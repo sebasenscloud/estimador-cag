@@ -141,8 +141,23 @@ def generate_structured_from_messages(
     """
     start = time.perf_counter()
     model = model or settings.llm_model
+    client = get_client()
+    retries = [0]
+
+    def on_parse_error(error: Exception) -> None:
+        # Cada respuesta que no pasa la validación cuesta una llamada más.
+        retries[0] += 1
+        logger.warning(
+            "llm_validation_retry",
+            purpose=purpose,
+            model=model,
+            attempt=retries[0],
+            error=str(error)[:300],
+        )
+
+    client.on("parse:error", on_parse_error)
     try:
-        result, completion = get_client().chat.completions.create_with_completion(
+        result, completion = client.chat.completions.create_with_completion(
             model=model,
             messages=messages,
             response_model=response_model,
@@ -173,6 +188,7 @@ def generate_structured_from_messages(
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         cost_usd=estimate_cost(model, tokens_in, tokens_out),
+        validation_retries=retries[0],
     )
     logger.info(
         "llm_request_completed",

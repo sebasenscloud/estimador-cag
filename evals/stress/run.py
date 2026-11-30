@@ -63,6 +63,7 @@ CSV_COLUMNS = [
     "cost_usd",
     "latency_ms",
     "llm_calls",
+    "validation_retries",
     "wall_clock_ms",
     "last_resolved_tier",
     "latency_budget_passed",

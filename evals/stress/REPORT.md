@@ -99,7 +99,7 @@ compresión (turno 7): cada turno suma una llamada al resumidor y el overhead
 fuera de la estimación sube de una mediana de 2,3 s a 12,8 s. Un hallazgo que
 no esperábamos: **10 de los 20 turnos tuvieron reintentos de Instructor**
 (los saltos de `tokens_in` de ~8.000 a ~16.000-30.000 son el uso acumulado de
-2 o 3 intentos, típicamente porque las fases no suman el total). Esos
+2 o 3 intentos; la causa más probable es que las fases no sumaban el total, pero esta corrida no registraba el motivo). Esos
 reintentos explican los picos de latencia y de costo. Además, el resumen
 superó el largo pedido (hasta 2.749 caracteres contra `SUMMARY_MAX_CHARS =
 1500`): el límite está solo en el prompt y nadie lo hace cumplir.
@@ -145,6 +145,26 @@ middle).
 | 2 | Costo | USD 0,031 por turno desde el turno 7 contra un tope de 0,02 | growing, 0 KB |
 | 3 | Ventana de contexto | No se rompió: ~9.000 tokens contra 200.000 | growing, 0 KB |
 | 4 | Lost in the middle | No medido: el dato rastreado vive en la metadata, no en el centro del contexto | — |
+
+---
+
+## Arreglos aplicados después de esta corrida
+
+La corrida de arriba es **anterior** a estos cambios; sus números no se
+rehicieron (la próxima corrida dirá cuánto mejoraron):
+
+1. **Totales calculados en código** (política FIX en lugar de RETRY):
+   `EstimationResult` recalcula `total_duration_weeks` y `total_cost_eur` como
+   la suma de las fases, en vez de rechazar la respuesta y hacer que Instructor
+   la pida de nuevo. Log `totals_recomputed` cuando el modelo había sumado mal.
+2. **Reintentos medidos:** cada respuesta rechazada por la validación queda en
+   `validation_retries` (métricas de cada llamada, `observation` y una columna
+   nueva del CSV) y en el log `llm_validation_retry`. Así se ve si quedan
+   reintentos por otra causa: la atribución a la suma de las fases es una
+   hipótesis que esta corrida no podía confirmar.
+3. **Largo del resumen garantizado:** si supera `SUMMARY_MAX_CHARS`, el
+   validador lo rechaza y el resumidor lo acorta (reintento sobre la llamada
+   barata, no sobre la estimación).
 
 ---
 

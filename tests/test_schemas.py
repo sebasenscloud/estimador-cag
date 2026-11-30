@@ -13,18 +13,20 @@ def test_valid_result_is_accepted(estimation_result):
     assert len(estimation_result.phases) == 3
 
 
-def test_weeks_must_match_sum_of_phases(estimation_result):
-    with pytest.raises(ValidationError, match="total_duration_weeks"):
-        EstimationResult.model_validate(
-            result_data(estimation_result, total_duration_weeks=20)
-        )
+def test_totals_are_recomputed_from_the_phases(estimation_result):
+    """Política FIX: si el modelo suma mal, se corrige en código, sin reintento."""
+    result = EstimationResult.model_validate(
+        result_data(estimation_result, total_duration_weeks=20, total_cost_eur=99000)
+    )
+
+    assert result.total_duration_weeks == sum(p.duration_weeks for p in result.phases)
+    assert result.total_cost_eur == sum(p.cost_eur for p in result.phases)
 
 
-def test_cost_must_match_sum_of_phases(estimation_result):
-    with pytest.raises(ValidationError, match="total_cost_eur"):
-        EstimationResult.model_validate(
-            result_data(estimation_result, total_cost_eur=99000)
-        )
+def test_correct_totals_are_kept(estimation_result):
+    result = EstimationResult.model_validate(result_data(estimation_result))
+
+    assert result.total_cost_eur == estimation_result.total_cost_eur
 
 
 def test_confidence_must_be_a_percentage(estimation_result):

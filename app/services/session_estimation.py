@@ -199,6 +199,7 @@ def _run_turn(
         cost_usd=_total_cost(llm_calls),
         latency_ms=sum(call.latency_ms for call in estimation_calls),
         llm_calls=len(llm_calls),
+        validation_retries=sum(call.validation_retries for call in estimation_calls),
         last_resolved_tier=session.last_resolved_tier,
     )
     logger.info("turn_observed", **observation.model_dump())

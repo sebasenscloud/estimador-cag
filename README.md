@@ -21,7 +21,7 @@ Navegador → Streamlit (formulario) → POST /api/v1/estimate → FastAPI → I
 - **Salida estructurada con Instructor + LiteLLM:** el LLM devuelve JSON que cumple `EstimationResult`. Si no lo cumple, Instructor le reenvía el error al modelo y reintenta.
 - **Una sola interfaz para todos los proveedores:** cambiar de `openai/gpt-4o-mini` a `anthropic/claude-haiku-4-5` es una línea en `.env`.
 - **Streaming parcial con Instructor** (`POST /api/v1/estimate/stream`): el `EstimationResult` llega campo por campo y la UI muestra las fases a medida que se generan; el resultado final se valida igual que sin streaming.
-- **Guardrails de salida** con políticas declaradas: *fix · retry* (Instructor reintenta) y *filter* (respuesta degradada "Out of scope").
+- **Guardrails de salida** con políticas declaradas: *fix* (los totales se recalculan en código), *retry* (Instructor reintenta lo que no valida) y *filter* (respuesta degradada "Out of scope").
 - **Caching exact-match:** una solicitud idéntica (mismo modelo, versión de prompt, tipo, nivel de detalle y descripción) sale de una caché en memoria (LRU) sin llamar al LLM. La respuesta lo indica con `cached`.
 - **Observabilidad con structlog:** se registra cada llamada al LLM (modelo, versión del prompt, opciones elegidas, tokens, duración, acierto de caché, errores) y cada request HTTP de la API.
 - **Prompts versionados con Jinja2** (`app/prompts/`): el system y el user prompt viven en plantillas `.j2`. La versión activa se elige con `PROMPT_VERSION`.
@@ -44,7 +44,7 @@ EstimationResult ──► caché ──► EstimationResponse ──► Streaml
 ```
 
 - **El orden de los campos importa:** `phases` va antes que los totales, así el modelo detalla las fases y recién después suma.
-- **`@model_validator`** comprueba que `total_duration_weeks` y `total_cost_eur` sean exactamente la suma de las fases.
+- **`@model_validator`** recalcula `total_duration_weeks` y `total_cost_eur` como la suma de las fases (política *fix*). Antes los rechazaba y Instructor le pedía al modelo rehacer la respuesta entera: en el stress test de la Sesión 6, 10 de 20 turnos tuvieron reintentos que duplicaban tokens, costo y latencia. La aritmética determinista no es trabajo del LLM; si el modelo sumó mal, queda el log `totals_recomputed`.
 - **`output_format` es una decisión de la UI:** el prompt y los datos son los mismos para los tres formatos; Streamlit elige cómo dibujarlos.
 
 ## Prompts
@@ -95,8 +95,8 @@ No hace falta tocar código. Cada respuesta indica en `prompt_version` qué vers
 |---|---|---|
 | `summary` | texto | Resumen y supuestos |
 | `phases` | lista de `Phase` | Al menos una; cada fase con `name`, `description`, `duration_weeks` (≥ 1), `cost_eur` (≥ 0) y `confidence_pct` (0-100) |
-| `total_duration_weeks` | entero | Igual a la suma de las fases |
-| `total_cost_eur` | entero | Igual a la suma de las fases |
+| `total_duration_weeks` | entero | La suma de las fases (se calcula en código) |
+| `total_cost_eur` | entero | La suma de las fases (se calcula en código) |
 | `confidence_pct` | entero | 0-100 |
 
 Errores:
@@ -162,6 +162,7 @@ Cada llamada del wrapper (`app/services/llm_wrapper.py`) devuelve un `LLMCall` c
 | `latency_ms` | Duración de la llamada, incluidos los reintentos de Instructor |
 | `tokens_in` / `tokens_out` | Tokens informados por el proveedor |
 | `cost_usd` | Costo calculado con la tabla `MODEL_COSTS` (USD por millón de tokens de entrada y de salida) |
+| `validation_retries` | Respuestas rechazadas por la validación y reenviadas por Instructor (hook `parse:error`, log `llm_validation_retry`). Sus tokens ya están sumados en `tokens_in`/`tokens_out`: Instructor acumula el uso de todos los intentos |
 
 Las métricas se registran en el log `llm_request_completed`, y los turnos de sesión las devuelven en `llm_calls` (una entrada por cada llamada del turno). Si un modelo no está en `MODEL_COSTS`, `cost_usd` es `null`: hay que agregarlo a la tabla.
 
@@ -246,6 +247,7 @@ Lo crítico se queda **literal** (ancla), lo demás se **resume** y lo reciente 
 - **Un solo resumen por pasada**, rehecho entero a partir del anterior: nada de resumen de resúmenes.
 - **Si solo salen anclas**, se mueven sin llamar al LLM.
 - **Si el summarizer falla**, no se recorta: los turnos quedan en la ventana y se reintenta en el próximo turno (log `summary_failed`). No se pierde información.
+- **El largo del resumen se hace cumplir en código**, no solo en el prompt: si supera `SUMMARY_MAX_CHARS`, el validador de `_ConversationSummary` lo rechaza e Instructor le pide al resumidor que lo acorte (un reintento sobre la llamada barata). En el stress test llegó a 2.749 caracteres con un máximo de 1.500.
 - `SUMMARY_MODEL` permite resumir con un modelo más barato que `LLM_MODEL`. La llamada aparece en `llm_calls` con `purpose=summary` y su costo.
 
 Demo del curso, reproducida en `tests/test_compression.py` (`max_turns=6`, NDA en el turno 1):
@@ -519,7 +521,7 @@ Sigue al runner del curso con dos diferencias: un rechazo del guardrail de entra
 
 Mide con números dónde se rompe el CAG: ventana de contexto, costo, latencia o *lost in the middle*. Esos números justifican el paso a RAG del módulo 3.
 
-**Telemetría por turno.** Cada respuesta de `POST /sessions/{id}/estimate` (y `estimate-acb`) trae `observation` (`TurnObservation`): turno, caracteres del mensaje y de los adjuntos, mensajes en la ventana, anclas, largo del resumen, tokens, latencia, costo, cantidad de llamadas y tier. El log `turn_observed` registra lo mismo. `tokens_in`, `tokens_out` y `latency_ms` son de la llamada de estimación (la que recibe todo el contexto); `cost_usd` suma todas las llamadas del turno. `GET /sessions/{id}` devuelve además el texto del resumen.
+**Telemetría por turno.** Cada respuesta de `POST /sessions/{id}/estimate` (y `estimate-acb`) trae `observation` (`TurnObservation`): turno, caracteres del mensaje y de los adjuntos, mensajes en la ventana, anclas, largo del resumen, tokens, latencia, costo, cantidad de llamadas, reintentos por validación (`validation_retries`) y tier. El log `turn_observed` registra lo mismo. `tokens_in`, `tokens_out` y `latency_ms` son de la llamada de estimación (la que recibe todo el contexto); `cost_usd` suma todas las llamadas del turno. `GET /sessions/{id}` devuelve además el texto del resumen.
 
 **Escenarios** (`evals/stress/scenarios.py`, del curso): tres conversaciones de 20 turnos en una misma sesión.
 

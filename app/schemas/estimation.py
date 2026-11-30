@@ -2,6 +2,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
+import structlog
 from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.critic import BossTrace
@@ -11,6 +12,9 @@ from app.sessions import MetadataChange, ProjectMetadata
 # Debajo de esta confianza, el modelo tiene que declarar que no puede estimar.
 LOW_CONFIDENCE_PCT = 40
 OUT_OF_SCOPE_PREFIX = "Out of scope:"
+
+
+logger = structlog.get_logger()
 
 
 class ProjectType(str, Enum):
@@ -57,35 +61,45 @@ class EstimationResult(BaseModel):
     """Estimación estructurada que devuelve el LLM.
 
     El orden de los campos importa: el modelo genera primero el resumen y las
-    fases, y recién después los totales, que tienen que cerrar con las fases.
+    fases, y recién después los totales.
+
+    Los totales se CALCULAN en código como la suma de las fases (política FIX,
+    no RETRY). Antes, si no cerraban, Instructor le pedía al modelo rehacer la
+    respuesta entera: en el stress test de la Sesión 6, 10 de 20 turnos
+    tuvieron reintentos que duplicaban tokens, costo y latencia. La aritmética
+    determinista no es trabajo del LLM. Si el modelo se había equivocado, queda
+    el log `totals_recomputed`.
     """
 
     summary: str = Field(description="Resumen del proyecto y del enfoque, 2-3 frases.")
     phases: list[Phase] = Field(min_length=1, description="Fases en orden.")
     total_duration_weeks: int = Field(
-        ge=1, description="Suma de duration_weeks de todas las fases."
+        ge=1,
+        description="Suma de duration_weeks de todas las fases (se recalcula en código).",
     )
     total_cost_eur: int = Field(
-        ge=0, description="Suma de cost_eur de todas las fases."
+        ge=0,
+        description="Suma de cost_eur de todas las fases (se recalcula en código).",
     )
     confidence_pct: int = Field(
         ge=0, le=100, description="Confianza global en la estimación (0-100)."
     )
 
     @model_validator(mode="after")
-    def phases_sum_matches_total(self) -> "EstimationResult":
+    def totals_from_phases(self) -> "EstimationResult":
+        """Guardrail FIX: los totales son la suma de las fases, siempre."""
         weeks = sum(phase.duration_weeks for phase in self.phases)
         cost = sum(phase.cost_eur for phase in self.phases)
-        if weeks != self.total_duration_weeks:
-            raise ValueError(
-                f"total_duration_weeks es {self.total_duration_weeks}, "
-                f"pero la suma de las fases da {weeks}."
+        if (weeks, cost) != (self.total_duration_weeks, self.total_cost_eur):
+            logger.info(
+                "totals_recomputed",
+                model_weeks=self.total_duration_weeks,
+                phases_weeks=weeks,
+                model_cost_eur=self.total_cost_eur,
+                phases_cost_eur=cost,
             )
-        if cost != self.total_cost_eur:
-            raise ValueError(
-                f"total_cost_eur es {self.total_cost_eur}, "
-                f"pero la suma de las fases da {cost}."
-            )
+            self.total_duration_weeks = weeks
+            self.total_cost_eur = cost
         return self
 
     @model_validator(mode="after")
@@ -147,6 +161,8 @@ class TurnObservation(BaseModel):
     cost_usd: float | None = None
     latency_ms: int = Field(ge=0)
     llm_calls: int = Field(ge=0)
+    # Reintentos por validación en las llamadas de estimación del turno.
+    validation_retries: int = Field(default=0, ge=0)
     last_resolved_tier: str | None = None
 
 

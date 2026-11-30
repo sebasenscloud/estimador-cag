@@ -16,7 +16,7 @@ Así no se pierde información, a cambio de un prompt un poco más largo.
 """
 
 import structlog
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
 from app.prompts.loader import render_summary_prompt
@@ -36,6 +36,22 @@ PROMPT_VERSION = "v1"
 
 class _ConversationSummary(BaseModel):
     summary: str = Field(description="El resumen completo y actualizado.")
+
+    @field_validator("summary")
+    @classmethod
+    def within_max_chars(cls, value: str) -> str:
+        """El largo máximo se hace cumplir acá, no solo en el prompt: en el
+        stress test el resumen llegó a 2.749 caracteres con un máximo de 1.500.
+        Si se pasa, Instructor le pide al resumidor que lo acorte (un reintento
+        sobre la llamada barata, no sobre la estimación)."""
+        limit = settings.summary_max_chars
+        if len(value.strip()) > limit:
+            raise ValueError(
+                f"El resumen tiene {len(value.strip())} caracteres y el máximo es "
+                f"{limit}. Acortalo: conservá los compromisos, cifras y decisiones, "
+                "y quitá los detalles que no cambian la estimación."
+            )
+        return value
 
 
 def apply_compression(history: ConversationHistory) -> LLMCallMetrics | None:
