@@ -14,13 +14,17 @@ USER_MESSAGE = "<descripcion>App de turnos con login y calendario.</descripcion>
 
 
 class FakeCompletions:
-    def __init__(self, result=None, error=None):
+    def __init__(self, result=None, error=None, rejected=0):
         self.result = result
         self.error = error
+        self.rejected = rejected  # respuestas que "no pasan la validación"
         self.calls = []
+        self.hooks = {}
 
     def create_with_completion(self, **kwargs):
         self.calls.append(kwargs)
+        for _ in range(self.rejected):
+            self.hooks["parse:error"](ValueError("la suma no cierra"))
         if self.error is not None:
             raise self.error
         usage = SimpleNamespace(prompt_tokens=1200, completion_tokens=300)
@@ -30,7 +34,10 @@ class FakeCompletions:
 @pytest.fixture
 def fake_completions(monkeypatch, estimation_result):
     completions = FakeCompletions(result=estimation_result)
-    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=completions),
+        on=lambda name, handler: completions.hooks.__setitem__(name, handler),
+    )
     monkeypatch.setattr(llm_wrapper, "get_client", lambda: client)
     monkeypatch.setattr(settings, "llm_model", "anthropic/claude-haiku-4-5")
     monkeypatch.setattr(settings, "anthropic_api_key", "fake-key")
@@ -221,3 +228,17 @@ def test_generate_from_messages_sends_the_array_unchanged(fake_completions):
     llm_wrapper.generate_structured_from_messages(messages, EstimationResult)
 
     assert fake_completions.calls[0]["messages"] == messages
+
+
+def test_validation_retries_are_counted_in_the_metrics(fake_completions):
+    fake_completions.rejected = 2
+
+    call = llm_wrapper.generate_structured("system", "user", EstimationResult)
+
+    assert call.metrics.validation_retries == 2
+
+
+def test_no_retries_by_default(fake_completions):
+    call = llm_wrapper.generate_structured("system", "user", EstimationResult)
+
+    assert call.metrics.validation_retries == 0

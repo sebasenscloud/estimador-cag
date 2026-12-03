@@ -133,7 +133,8 @@ def test_stream_uses_cache_on_second_call(stream_calls):
 def test_stream_falls_back_to_retry_when_final_partial_is_invalid(
     monkeypatch, estimation_result
 ):
-    broken = estimation_result.model_dump() | {"total_cost_eur": 1}
+    # Confianza baja sin el prefijo "Out of scope:": no pasa la validación.
+    broken = estimation_result.model_dump() | {"confidence_pct": 10}
 
     def fake_stream_structured(system_prompt, user_message, response_model):
         yield EstimationResult.model_construct(**broken)

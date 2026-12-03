@@ -114,3 +114,11 @@ def test_summarizer_uses_the_configured_model(monkeypatch):
 
     assert seen == {"purpose": "summary", "model": "anthropic/claude-haiku-4-5"}
     assert metrics.purpose == "summary"
+
+
+def test_summary_longer_than_the_limit_is_rejected_so_instructor_retries(monkeypatch):
+    monkeypatch.setattr(settings, "summary_max_chars", 50)
+
+    with pytest.raises(ValueError, match="máximo es 50"):
+        compression._ConversationSummary(summary="x" * 51)
+    assert compression._ConversationSummary(summary="x" * 50).summary == "x" * 50

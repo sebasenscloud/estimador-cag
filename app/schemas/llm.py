@@ -12,3 +12,6 @@ class LLMCallMetrics(BaseModel):
     tokens_out: int | None = None
     # None si el modelo no está en MODEL_COSTS o el proveedor no informó tokens.
     cost_usd: float | None = None
+    # Respuestas rechazadas por la validación y reenviadas por Instructor. Sus
+    # tokens ya están sumados en tokens_in/tokens_out (Instructor acumula el uso).
+    validation_retries: int = 0

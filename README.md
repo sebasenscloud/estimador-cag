@@ -21,7 +21,7 @@ Navegador → Streamlit (formulario) → POST /api/v1/estimate → FastAPI → I
 - **Salida estructurada con Instructor + LiteLLM:** el LLM devuelve JSON que cumple `EstimationResult`. Si no lo cumple, Instructor le reenvía el error al modelo y reintenta.
 - **Una sola interfaz para todos los proveedores:** cambiar de `openai/gpt-4o-mini` a `anthropic/claude-haiku-4-5` es una línea en `.env`.
 - **Streaming parcial con Instructor** (`POST /api/v1/estimate/stream`): el `EstimationResult` llega campo por campo y la UI muestra las fases a medida que se generan; el resultado final se valida igual que sin streaming.
-- **Guardrails de salida** con políticas declaradas: *fix · retry* (Instructor reintenta) y *filter* (respuesta degradada "Out of scope").
+- **Guardrails de salida** con políticas declaradas: *fix* (los totales se recalculan en código), *retry* (Instructor reintenta lo que no valida) y *filter* (respuesta degradada "Out of scope").
 - **Caching exact-match:** una solicitud idéntica (mismo modelo, versión de prompt, tipo, nivel de detalle y descripción) sale de una caché en memoria (LRU) sin llamar al LLM. La respuesta lo indica con `cached`.
 - **Observabilidad con structlog:** se registra cada llamada al LLM (modelo, versión del prompt, opciones elegidas, tokens, duración, acierto de caché, errores) y cada request HTTP de la API.
 - **Prompts versionados con Jinja2** (`app/prompts/`): el system y el user prompt viven en plantillas `.j2`. La versión activa se elige con `PROMPT_VERSION`.
@@ -44,7 +44,7 @@ EstimationResult ──► caché ──► EstimationResponse ──► Streaml
 ```
 
 - **El orden de los campos importa:** `phases` va antes que los totales, así el modelo detalla las fases y recién después suma.
-- **`@model_validator`** comprueba que `total_duration_weeks` y `total_cost_eur` sean exactamente la suma de las fases.
+- **`@model_validator`** recalcula `total_duration_weeks` y `total_cost_eur` como la suma de las fases (política *fix*). Antes los rechazaba y Instructor le pedía al modelo rehacer la respuesta entera: en el stress test de la Sesión 6, 10 de 20 turnos tuvieron reintentos que duplicaban tokens, costo y latencia. La aritmética determinista no es trabajo del LLM; si el modelo sumó mal, queda el log `totals_recomputed`.
 - **`output_format` es una decisión de la UI:** el prompt y los datos son los mismos para los tres formatos; Streamlit elige cómo dibujarlos.
 
 ## Prompts
@@ -95,8 +95,8 @@ No hace falta tocar código. Cada respuesta indica en `prompt_version` qué vers
 |---|---|---|
 | `summary` | texto | Resumen y supuestos |
 | `phases` | lista de `Phase` | Al menos una; cada fase con `name`, `description`, `duration_weeks` (≥ 1), `cost_eur` (≥ 0) y `confidence_pct` (0-100) |
-| `total_duration_weeks` | entero | Igual a la suma de las fases |
-| `total_cost_eur` | entero | Igual a la suma de las fases |
+| `total_duration_weeks` | entero | La suma de las fases (se calcula en código) |
+| `total_cost_eur` | entero | La suma de las fases (se calcula en código) |
 | `confidence_pct` | entero | 0-100 |
 
 Errores:
@@ -162,6 +162,7 @@ Cada llamada del wrapper (`app/services/llm_wrapper.py`) devuelve un `LLMCall` c
 | `latency_ms` | Duración de la llamada, incluidos los reintentos de Instructor |
 | `tokens_in` / `tokens_out` | Tokens informados por el proveedor |
 | `cost_usd` | Costo calculado con la tabla `MODEL_COSTS` (USD por millón de tokens de entrada y de salida) |
+| `validation_retries` | Respuestas rechazadas por la validación y reenviadas por Instructor (hook `parse:error`, log `llm_validation_retry`). Sus tokens ya están sumados en `tokens_in`/`tokens_out`: Instructor acumula el uso de todos los intentos |
 
 Las métricas se registran en el log `llm_request_completed`, y los turnos de sesión las devuelven en `llm_calls` (una entrada por cada llamada del turno). Si un modelo no está en `MODEL_COSTS`, `cost_usd` es `null`: hay que agregarlo a la tabla.
 
@@ -246,6 +247,7 @@ Lo crítico se queda **literal** (ancla), lo demás se **resume** y lo reciente 
 - **Un solo resumen por pasada**, rehecho entero a partir del anterior: nada de resumen de resúmenes.
 - **Si solo salen anclas**, se mueven sin llamar al LLM.
 - **Si el summarizer falla**, no se recorta: los turnos quedan en la ventana y se reintenta en el próximo turno (log `summary_failed`). No se pierde información.
+- **El largo del resumen se hace cumplir en código**, no solo en el prompt: si supera `SUMMARY_MAX_CHARS`, el validador de `_ConversationSummary` lo rechaza e Instructor le pide al resumidor que lo acorte (un reintento sobre la llamada barata). En el stress test llegó a 2.749 caracteres con un máximo de 1.500.
 - `SUMMARY_MODEL` permite resumir con un modelo más barato que `LLM_MODEL`. La llamada aparece en `llm_calls` con `purpose=summary` y su costo.
 
 Demo del curso, reproducida en `tests/test_compression.py` (`max_turns=6`, NDA en el turno 1):
@@ -515,6 +517,209 @@ uv run python -m evals.run --mode actor --limit 8
 
 Sigue al runner del curso con dos diferencias: un rechazo del guardrail de entrada en un caso que espera fuera de scope se puntúa como respuesta `Out of scope:` con nuestro contrato (en el curso, costo 0 / 1 semana), y el tier se registra pero no cuenta para pasar o fallar.
 
+## Stress test del CAG (Sesión 6, ejercicio)
+
+Mide con números dónde se rompe el CAG: ventana de contexto, costo, latencia o *lost in the middle*. Esos números justifican el paso a RAG del módulo 3.
+
+**Telemetría por turno.** Cada respuesta de `POST /sessions/{id}/estimate` (y `estimate-acb`) trae `observation` (`TurnObservation`): turno, caracteres del mensaje y de los adjuntos, mensajes en la ventana, anclas, largo del resumen, tokens, latencia, costo, cantidad de llamadas, reintentos por validación (`validation_retries`) y tier. El log `turn_observed` registra lo mismo. `tokens_in`, `tokens_out` y `latency_ms` son de la llamada de estimación (la que recibe todo el contexto); `cost_usd` suma todas las llamadas del turno. `GET /sessions/{id}` devuelve además el texto del resumen.
+
+**Escenarios** (`evals/stress/scenarios.py`, del curso): tres conversaciones de 20 turnos en una misma sesión.
+
+| Escenario | Qué estresa |
+|---|---|
+| `growing` | Los requisitos crecen; ¿el nombre del turno 1 sobrevive a la ventana? |
+| `pivot` | En el turno 5 el stack pasa de React a Flutter; ¿la metadata pierde React? |
+| `contradiction` | Turno 3: presupuesto 30k; turno 8: 80k. ¿Qué versión queda? |
+
+**Métricas** (`evals/stress/metrics.py`, deterministas): `latency_budget` (latencia del turno contra un SLA, 8000 ms), `cost_budget` (costo del turno contra USD 0,02) y `memory_drift` (¿el dato del turno 1 sigue en el snapshot de la sesión? Búsqueda de texto acotada a un campo; el log de cambios de la metadata no cuenta, porque guarda valores que ya no llegan al prompt).
+
+**Adjuntos de prueba.** `evals/stress/fixtures/build_pdfs.py` (con `fpdf2`, dependencia de desarrollo) genera PDFs de 5, 20, 50 y 100 KB de texto. Con nuestro tope de 20.000 caracteres por adjunto, los de 50 y 100 KB llegan truncados al largo del de 20 KB.
+
+**Runner** (`evals/stress/run.py`): escenarios × tamaños × repeticiones, una fila de CSV por turno (`evals/stress/results.csv`, no se commitea) y un resumen con P50/P95, costo y % de drift. **Llama al LLM real**: `--max-total-usd` (por defecto 5) corta la corrida si el gasto acumulado lo supera. Con el CSV se completa `evals/stress/REPORT.md`, que tiene los comandos para cada tamaño de corrida.
+
+## Sesión 6: Data-driven AI
+
+Preparar el corpus antes de vectorizar: decidir (CAG, RAG o híbrido) → catalogar → ingerir → limpiar → proteger (PII y GDPR). Hoy no se vectoriza nada: se preparan los datos para que merezcan serlo. Referencia: rama `session_06_live` del curso.
+
+### Pre-flight: el stack sano antes de construir
+
+```bash
+uv run python -m scripts.preflight_s06
+```
+
+`scripts/preflight_s06.py` corre una comprobación por función y sale con código 1 si alguna falla, para no descubrir el problema a mitad de una demo:
+
+| Comprobación | Qué verifica |
+|---|---|
+| Versión de Python | 3.11 o más |
+| Paquetes requeridos | pandas, Pandera, PyYAML, openpyxl, Presidio, spaCy, Faker y el modelo `es_core_news_md`, con versión mínima |
+| spaCy `es_core_news_md` | Que el modelo en español reconozca «Laura Fernández» como persona |
+| Corpus de ejemplo | Que `data/seed/` tenga JSON, TXT y XLSX, y que los textos sean UTF-8 |
+| Catálogo válido | Que `data/catalog/catalog.yaml` valide |
+| Estimador (health) | Que el servicio responda en `ESTIMATOR_API_URL` |
+| Almacén de seudónimos | Que el mismo valor devuelva el mismo seudónimo |
+
+**La más importante es la de spaCy.** Presidio detecta personas con spaCy y por defecto usa el modelo en inglés: sobre nombres hispanos devuelve cero personas **sin avisar**, y la pseudonimización parecería funcionar con los nombres en claro. Por eso `es_core_news_md` es una dependencia fija del proyecto (el wheel oficial de explosion), no un paso manual.
+
+Las piezas que todavía no existen salen como ⏳ pendientes, con el paso que las crea, y no cuentan como falla: el pre-flight crece con la sesión. Errores típicos que cubre o anticipa: archivos en Latin-1 en lugar de UTF-8, el modelo de spaCy ausente y las versiones viejas de Pandera (se importa como `pandera.pandas`).
+
+Diferencias con el curso: no instalamos `unstructured` (cientos de MB; los PDFs ya los resuelven pypdf y PyMuPDF) ni Postgres (la tabla de seudónimos vive en memoria por ahora); el health check es `GET /`.
+
+### Paso 2.1 · ¿CAG, RAG o híbrido?
+
+```bash
+uv run python -m app.ingestion.architecture                       # con nuestro modelo
+uv run python -m app.ingestion.architecture --model gpt-4o-mini   # con el del curso
+```
+
+`app/ingestion/architecture.py` (portado del curso) convierte la decisión en código que se ejecuta. No forma parte de la API: es un análisis que se corre **antes** de ingerir nada.
+
+**Las cuatro restricciones del CAG son un AND** (`CAGViability.viable` es un `all([...])`): con una sola en rojo, el CAG no es viable.
+
+| Restricción | Cuándo está en verde |
+|---|---|
+| Ventana de contexto | El corpus entra en el 70% de la ventana (el resto es para system, historial y respuesta) |
+| Costo | El modelo tiene caché de prefijo y el corpus cambia como mucho una vez por semana |
+| Latencia | El corpus tiene 100.000 tokens o menos |
+| Lost in the middle | Ídem: por encima, el modelo atiende peor lo que queda en el centro |
+
+**Los cuatro ejes de la recomendación** (`recommend_architecture`): volumen (¿cabe?), frecuencia de refresco (¿es estable?), trazabilidad (¿hay que citar la fuente?) y control de acceso (¿hay que filtrar por usuario?). Si se cumplen los cuatro → `CAG`. Si cabe y es estable pero hay que citar o filtrar → `Hybrid` (lo estable por CAG, lo volátil o sensible por RAG). Si no → `RAG`.
+
+**Resultado para el Proyecto 2 del curso** (250.000 tokens, refresco semanal, trazabilidad y control de acceso obligatorios): **RAG**, con tres restricciones en rojo (ventana, latencia y lost in the middle). Pasa igual con los 200.000 tokens de Haiku 4.5: la ventana útil es de 140.000.
+
+El fine-tuning no está en el árbol: enseña *cómo* responder, no aporta datos ni trazabilidad. Diferencia con el curso: sumamos el perfil de nuestro modelo (`claude-haiku-4-5`) y el CLI elige el modelo con `--model`.
+
+### Paso 2.2 · Catálogo de fuentes
+
+**Antipatrón: vectorizar primero, mirar después.** Los errores no salen el día 1, salen el día 60: versiones mezcladas (la propuesta inicial y la firmada conviven y se recupera la equivocada), fuentes podridas (tarifas viejas que dan respuestas seguras y falsas) y huecos donde el modelo inventa algo plausible. Las tres causas tienen la misma raíz: nadie miró lo que había. Por eso se empieza por el **inventario**.
+
+**Datos de ejemplo** (`data/seed/`, copiados del curso, con suciedad a propósito): 6 presupuestos JSON en `budgets/` (dos versiones del mismo, monedas `eur`/`EUR`, fechas en dos formatos, un monto negativo), 3 transcripciones en `transcripts/` (una de 2023 sin etiquetas de hablante) y el Excel de tarifas `rate_card_2024.xlsx`.
+
+**Inspeccionar: hechos antes que opiniones.**
+
+```bash
+uv run python -m app.ingestion.catalog.inspect data/seed
+```
+
+`inspect.py` cuenta archivos, tamaño, formatos y la última modificación de cada carpeta. No puntúa la calidad: el censo mide lo medible y la calidad la decide una persona. Limitación: la fecha de modificación es la del sistema de archivos y git no la conserva (un clon nuevo muestra la del checkout), así que es una pista y no una prueba; lo observado queda escrito en `refresh_observed`.
+
+**El catálogo es código, no documentación.** `data/catalog/catalog.yaml` se carga con `yaml.safe_load` y se valida con Pydantic (`app/ingestion/catalog/models.py`):
+
+```bash
+uv run python -m app.ingestion.catalog.loader data/catalog/catalog.yaml
+```
+
+| Fuente | Decisión | Motivo |
+|---|---|---|
+| `presupuestos_json` | **include** | Fuente principal; tiene PII, así que se seudonimiza (paso 2.5) |
+| `transcripciones_txt` | **review** | Un archivo de 2023 sin etiquetas de hablante rompe el parser por defecto |
+| `rate_card_xlsx` | **exclude** | `actuality=1`: tarifas de enero de 2024 |
+
+Reglas del contrato: tres decisiones (`review` es la tercera vía, para no colapsar todo a sí o no); si no es `include`, `decision_reason` es obligatorio; nombres en snake_case y únicos (son el identificador del endpoint de ingesta); `extra="forbid"`. La calidad tiene cuatro dimensiones de 1 a 5 (completitud, consistencia, actualidad, fiabilidad) que **no se promedian**: completitud 5 y fiabilidad 1 no es «calidad 3», son datos completos que pueden ser mentira. Excluir con el motivo escrito es disciplina, no desidia: el `git log` del YAML dice quién decidió qué y por qué.
+
+### Paso 2.3 · Ingesta y Document canónico
+
+**Tres capas y un contrato.**
+
+| Capa | Pregunta | Dónde |
+|---|---|---|
+| Loader | ¿Cómo llego al archivo? (disco hoy; Drive o S3 mañana). Entrega bytes y no sabe qué hay dentro | `app/ingestion/loaders/filesystem.py` |
+| Parser | ¿Qué hay dentro? Uno por formato, todos con la misma firma | `app/ingestion/parsers/` |
+| **Document** | El contrato común: texto + metadatos. Lo único que verá la Sesión 7 | `app/ingestion/documents/models.py` |
+
+`Document` tiene `extra="forbid"` (si un parser cuela un campo no declarado, Pydantic falla: mejor un error fuerte que uno silencioso), un `id` determinista (fuente + ruta + posición, estable entre re-ingestas) y en `metadata` la fuente, la versión del catálogo, el linaje, la sensibilidad y un `extra` con lo propio del formato. `Parser` es un `Protocol` (tipado estructural, sin herencia): cualquier clase con `parse(blob, context)` vale, y agregar un formato es registrar una clase en `ParserRegistry` (un parser por formato).
+
+**Un parser por formato, cada uno con su estrategia:**
+
+- **JSON → Markdown, no `json.dumps`.** Un JSON no se extrae: se decide cómo representarlo. El embedding entiende mejor `## Cliente · BetaNorte` que `{"client_name": "BetaNorte"}`. El parser no limpia (la moneda `eur` pasa tal cual): eso es el paso 2.4.
+- **TXT, un formato con dos modos.** Con etiquetas `[hh:mm:ss] Hablante:` → un Document por turno, con `speaker` y `timestamp`. Sin etiquetas (el archivo de 2023) → un Document por bloque y **sin** `speaker`: no se inventa. Si el archivo viene en Latin-1, se relee así en lugar de llenar el texto de «�».
+- XLSX, DOCX y PDF siguen el mismo patrón; como en el curso, hoy no están registrados.
+
+**La ingesta es offline: 202 y un job.** Indexar tarda y la petición no espera.
+
+```bash
+curl -X POST localhost:8000/api/v1/ingestion/runs -H 'Content-Type: application/json' \
+     -d '{"source_name": "presupuestos_json"}'          # → 202 {job_id, status: pending}
+curl localhost:8000/api/v1/ingestion/jobs/<job_id>        # → completed, documents_count: 6
+curl localhost:8000/api/v1/ingestion/jobs/<job_id>/documents
+```
+
+El router valida la fuente contra el catálogo, crea el job y lanza el orquestador (`app/ingestion/orchestrator.py`) como `BackgroundTask`. **El catálogo manda:** `rate_card_xlsx` y `transcripciones_txt` responden 400 `source_not_included` con el motivo escrito en el YAML, y una fuente desconocida 404 `unknown_source`. El job pasa por `pending → running → completed | failed`.
+
+Diferencias con el curso: los jobs viven en memoria (`app/ingestion/jobs.py`, misma interfaz que el repositorio de Postgres del curso; se pierden al reiniciar); el job guarda también los Documents y `GET /ingestion/jobs/{id}/documents` los muestra (propio, mientras no hay índice); `CATALOG_PATH` e `INGESTION_DATA_ROOT` configuran el catálogo y la raíz de datos.
+
+### Paso 2.4 · Limpieza y validación
+
+El Document garantiza la **forma**; nada garantiza todavía el **contenido**. Cuatro familias de suciedad en nuestros datos:
+
+| Familia | En los datos | Cómo daña al RAG |
+|---|---|---|
+| Formato heterogéneo | `"eur"` y `"EUR"`; `12/03/2024` y `2024-06-21` | Cada variante es un token distinto |
+| Duplicados divergentes | `BUDGET-2024-0005` en v1 y v2 | Se recupera la que se indexó primero |
+| Nulos disfrazados | `"client_name": "TBD"`, `"contact": "N/A"` | Se vectorizan como si fueran un dato |
+| Fuera de rango | `"total_amount": -50000` | Respuestas muy seguras sobre un absurdo |
+
+**Limpiar y validar son dos pasos distintos** (`app/ingestion/cleaning/`):
+
+1. **Limpieza permisiva que repara y no juzga** (`budget_records.py`, pandas): nulos disfrazados → `NA`, moneda en mayúsculas, fechas con `pd.to_datetime(errors="coerce", dayfirst=True)` (lo inválido pasa a `NaT`), números con `errors="coerce"`, y deduplicación con una **regla de negocio escrita en código**: gana la versión firmada más tarde.
+2. **Validación estricta que decide** (`schemas.py`, Pandera v2, `import pandera.pandas as pa`): `BudgetRecord` exige ids con formato, moneda en {EUR, USD, GBP}, monto entre 0 y 10.000.000 y fecha no nula. `strict=True, coerce=False`: el contrato es estricto siempre; lo que se relaja es la política.
+3. **Política de tres cubetas** (`policy.py`, `lazy=True` para juntar **todos** los errores y no solo el primero):
+
+| Cubeta | Cuándo | Qué pasa |
+|---|---|---|
+| Válida | Pasa todos los chequeos | Sigue al Document |
+| Cuarentena | Grave pero útil tras revisión (`not_nullable`, como una fecha que no se pudo convertir) | No entra al RAG; espera a un dueño |
+| Descartada | Contaminación clara (`greater_than_or_equal_to`, `isin`, `str_matches`) | Fuera, con log |
+
+**Demo** (reproduce la del curso):
+
+```bash
+uv run python -m scripts.demo_cleaning_s06
+```
+
+6 archivos → 5 filas (el dedup se queda con la v2 de `BUDGET-2024-0005`) → **3 válidas, 1 en cuarentena, 1 descartada**. Se descarta `BUDGET-2024-0004` (−50000). Va a cuarentena `BUDGET-2024-0002`, y no el del «TBD»: pandas infiere el formato de fecha de la primera fila (ISO), la española `12/03/2024` no encaja → `NaT` → falla `not_nullable`. El «TBD» del 0003 pasa porque `client_name` admite nulos. La lección: la limpieza no pudo reparar esa fecha y la validación la cazó; por eso son dos pasos. Para repararla habría que parsear cada formato explícitamente (o `format="mixed"`); lo dejamos como en el curso para que la demo muestre la cuarentena.
+
+### Paso 2.5 · PII y GDPR
+
+**El control de acceso no basta: el vector no sabe qué es sensible.** Tres formas de filtrar datos a través de un RAG: **directa** («¿qué clientes nos contrataron migraciones?» → los nombres, literales en los chunks), **por agregación** (preguntas inocentes que juntas reconstruyen el mapa) y **por inferencia** (tras «[PERSON], CEO de [ORG]» quedan sector, fechas e importes: alcanza para identificar a alguien).
+
+GDPR mínimo: dato personal es lo que identifica a una persona, también por combinación; **seudonimizado sigue siendo dato personal** (hay un mapeo), anonimizado es irreversible; y minimización: el estimador necesita patrones, no nombres reales. **Seudonimizar, no tachar:** cambiar «Javier Romero» por `[PERSON]` rompe la semántica (el curso cita caídas de 15-25% en retrieval); cambiarlo por otro nombre verosímil, y siempre el mismo, la conserva. La protección va **antes** del embedding.
+
+**Piezas** (`app/ingestion/pii/`, basadas en el curso):
+
+| Pieza | Qué hace |
+|---|---|
+| `analyzer.py` | Presidio conectado a spaCy **en español** (`PRESIDIO_SPACY_MODEL`). Por defecto Presidio usa inglés y sobre nombres españoles devuelve cero personas sin avisar; el pre-flight lo verifica |
+| `recognizers.py` | Identificadores del dominio que Presidio no trae: `BUDGET-\d{4}-\d{4}` y `CLI-\d{4}`, con score 0,95 |
+| `pseudonymizer.py` | `ConsistentPseudonymizer`: HMAC-SHA256 del valor con un salt (`PSEUDONYM_HASH_SALT`), seudónimo con un generador **por tipo** (Faker `es_ES`: un nombre por un nombre, un email por un email) y reemplazo de derecha a izquierda para no desplazar posiciones |
+| `mapping_store.py` | `(tipo, hash) → seudónimo`. Guarda el **hash, nunca el valor**. En memoria (en el curso, Postgres); `MappingStore` es un `Protocol` |
+
+**Demo:**
+
+```bash
+uv run python -m scripts.demo_pii_s06
+```
+
+Sobre la transcripción de BetaNorte reemplaza 14 entidades: nombres, emails, el presupuesto, el código de cliente y la ciudad. «Javier Romero» aparece varias veces y siempre sale el mismo seudónimo.
+
+**Falsos positivos (el curso avisa que saldrán):** «Quería» y «Diego Marín: Sí» se detectan como personas; el segundo, además, se come la etiqueta del hablante. Es el precio del NER en español. Remedios del curso: subir el umbral, una lista de exclusión o el modelo `es_core_news_lg`. Otro natural en nuestro pipeline: seudonimizar los Documents del paso 2.3 (un turno por Document, con el hablante en los metadatos) en lugar del texto crudo.
+
+**Derecho al olvido (GDPR art. 17), en cinco pasos:** 1) buscar en el almacén los seudónimos de la persona; 2) localizar en el índice los chunks que los contienen; 3) borrarlos del índice vectorial; 4) borrar sus mapeos (si reaparece, recibe un seudónimo nuevo); 5) dejarlo en un registro de auditoría. Hoy están el 1 y el 4 (`pseudonymizer.forget(tipo, valor)`); el 2 y el 3 llegan con el índice de la Sesión 7. Rotar el salt invalida **todos** los mapeos a la vez.
+
+Diferencias con el curso: almacén en memoria (se pierde al reiniciar); si dos detecciones se solapan gana la de mayor score y después la más larga (en el curso `CLI-0078` terminaba reemplazado por un nombre; acá queda como código); los seudónimos de ids salen del Faker sembrado (demo reproducible); y `forget()` por valor.
+
+### Cierre: cinco piezas, el corpus ya es defendible
+
+| # | Pieza | Dónde vive |
+|---|---|---|
+| 1 | Decisión arquitectónica: RAG | `app/ingestion/architecture.py` |
+| 2 | Catálogo versionado, tres fuentes auditadas | `data/catalog/catalog.yaml` + `app/ingestion/catalog/` |
+| 3 | Ingesta con Document canónico y endpoint asíncrono | `loaders/`, `parsers/`, `orchestrator.py`, `routers/ingestion.py` |
+| 4 | Limpieza, Pandera y reparar / cuarentena / descartar | `app/ingestion/cleaning/` |
+| 5 | Seudonimización y tabla de mapeo | `app/ingestion/pii/` |
+
+La exclusión del Excel, la cuarentena, la regla del dedup y el modelo en español tienen su motivo, y está escrito en el repo: eso es data-driven AI. La madurez documental marca el techo de precisión: un RAG directo sobre los documentos tal cual ronda el 60%; catálogo, Document común, limpieza, validación y PII lo llevan hacia el 80%. **Sesión 7:** chunking, embeddings y espacio vectorial (pgvector).
+
 ## Estructura
 
 ```
@@ -602,6 +807,11 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `BOSS_MAX_ITERATIONS` | Rondas máximas del ACB (cada una = actor + crítico) | `3` |
 | `MODERATION_ENABLED` | Capa de moderación del guardrail de entrada (necesita `OPENAI_API_KEY`) | `true` |
 | `MODERATION_MODEL` | Modelo de moderación de OpenAI | `omni-moderation-latest` |
+| `CATALOG_PATH` | Catálogo de fuentes de la ingesta | `data/catalog/catalog.yaml` |
+| `INGESTION_DATA_ROOT` | Raíz de los datos que resuelve el loader | `data/seed` |
+| `PRESIDIO_SPACY_MODEL` | Modelo de spaCy que usa Presidio (en español) | `es_core_news_md` |
+| `PSEUDONYM_FAKER_LOCALE` | Locale de los seudónimos | `es_ES` |
+| `PSEUDONYM_HASH_SALT` | Salt del HMAC de los mapeos; rotarlo invalida todos | `change-me-in-prod` |
 | `TIER_TECHNICAL_TERMS` | Términos técnicos distintos para resolver `developer` | `2` |
 | `TIER_SMALL_TEAM_SIZE` | Equipo máximo para resolver `pm` | `2` |
 | `ESTIMATOR_API_URL` | Dirección del servicio IA que usa el cliente | `http://127.0.0.1:8000` |
