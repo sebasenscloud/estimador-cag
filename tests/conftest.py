@@ -3,6 +3,7 @@ import re
 import pytest
 
 from app.config import settings
+from app.rag import embedding
 from app.schemas import EstimationResult, LLMCallMetrics
 from app.services import llm_wrapper
 from app.services.llm_wrapper import LLMCall
@@ -40,6 +41,9 @@ def block_real_llm_calls(monkeypatch):
     # La moderación del guardrail de entrada también es una llamada real.
     monkeypatch.setattr(llm_wrapper.litellm, "moderation", forbidden)
     monkeypatch.setattr(settings, "moderation_enabled", False)
+    # Y los embeddings de OpenAI: un test que no inyecta un cliente falso no
+    # puede crear el real.
+    monkeypatch.setattr(embedding, "OpenAI", forbidden)
 
 
 @pytest.fixture(autouse=True)
