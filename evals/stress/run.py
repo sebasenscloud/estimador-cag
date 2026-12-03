@@ -35,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from app.schemas import TurnObservation
+from app.domain.schemas import TurnObservation
 from evals.stress.metrics import (
     CostBudgetMetric,
     LatencyBudgetMetric,
@@ -206,7 +206,7 @@ def run_session(
         # En proceso, la sesión se borra del store (TestClient hereda de
         # httpx.Client, por eso se compara el tipo exacto).
         if type(client) is not httpx.Client:
-            from app.sessions import session_store
+            from app.generation.conversation.models import session_store
 
             session_store.delete(session_id)
     return rows

@@ -2,7 +2,7 @@
 
 Estimador de proyectos de software basado en **CAG (Cache-Augmented Generation)**. A partir de la descripción de un proyecto, genera una estimación **estructurada**: fases, duración en semanas, costo en euros y nivel de confianza.
 
-El contexto (estimaciones de ejemplo en `app/prompts/estimation/v1/examples.j2`) se inyecta directamente en el system prompt de cada llamada al LLM, sin base de datos ni búsqueda vectorial.
+El contexto (estimaciones de ejemplo en `app/foundation/prompts/estimation/v1/examples.j2`) se inyecta directamente en el system prompt de cada llamada al LLM, sin base de datos ni búsqueda vectorial.
 
 El proyecto tiene dos piezas:
 
@@ -17,14 +17,14 @@ Navegador → Streamlit (formulario) → POST /api/v1/estimate → FastAPI → I
 
 ## Características
 
-- **Contrato tipado con Pydantic v2** (`app/schemas/estimation.py`): request, response y el resultado estructurado (`EstimationResult`), con enums y validaciones. El cliente reutiliza las mismas clases.
+- **Contrato tipado con Pydantic v2** (`app/domain/schemas/estimation.py`): request, response y el resultado estructurado (`EstimationResult`), con enums y validaciones. El cliente reutiliza las mismas clases.
 - **Salida estructurada con Instructor + LiteLLM:** el LLM devuelve JSON que cumple `EstimationResult`. Si no lo cumple, Instructor le reenvía el error al modelo y reintenta.
 - **Una sola interfaz para todos los proveedores:** cambiar de `openai/gpt-4o-mini` a `anthropic/claude-haiku-4-5` es una línea en `.env`.
 - **Streaming parcial con Instructor** (`POST /api/v1/estimate/stream`): el `EstimationResult` llega campo por campo y la UI muestra las fases a medida que se generan; el resultado final se valida igual que sin streaming.
 - **Guardrails de salida** con políticas declaradas: *fix* (los totales se recalculan en código), *retry* (Instructor reintenta lo que no valida) y *filter* (respuesta degradada "Out of scope").
 - **Caching exact-match:** una solicitud idéntica (mismo modelo, versión de prompt, tipo, nivel de detalle y descripción) sale de una caché en memoria (LRU) sin llamar al LLM. La respuesta lo indica con `cached`.
 - **Observabilidad con structlog:** se registra cada llamada al LLM (modelo, versión del prompt, opciones elegidas, tokens, duración, acierto de caché, errores) y cada request HTTP de la API.
-- **Prompts versionados con Jinja2** (`app/prompts/`): el system y el user prompt viven en plantillas `.j2`. La versión activa se elige con `PROMPT_VERSION`.
+- **Prompts versionados con Jinja2** (`app/foundation/prompts/`): el system y el user prompt viven en plantillas `.j2`. La versión activa se elige con `PROMPT_VERSION`.
 
 ## Salida estructurada
 
@@ -50,7 +50,7 @@ EstimationResult ──► caché ──► EstimationResponse ──► Streaml
 ## Prompts
 
 ```
-app/prompts/
+app/foundation/prompts/
 ├── loader.py                 # render_estimation_prompt(request, version="v1") -> (system, user)
 └── estimation/
     └── v1/
@@ -65,7 +65,7 @@ app/prompts/
 
 ### Crear una versión nueva del prompt
 
-1. Copiá la carpeta `app/prompts/estimation/v1` como `v2` y editá las plantillas.
+1. Copiá la carpeta `app/foundation/prompts/estimation/v1` como `v2` y editá las plantillas.
 2. Cambiá `PROMPT_VERSION=v2` en `.env` y reiniciá el servicio IA.
 
 No hace falta tocar código. Cada respuesta indica en `prompt_version` qué versión la generó.
@@ -106,7 +106,7 @@ Errores:
 
 ### Pipeline y políticas de fallo
 
-`POST /api/v1/estimate`: el router (`app/routers/estimations.py`) solo valida el body, delega en el caso de uso y traduce errores a HTTP. El flujo vive en `app/services/estimation.py`, y **cada paso declara qué pasa cuando falla**:
+`POST /api/v1/estimate`: el router (`app/api/estimations.py`) solo valida el body, delega en el caso de uso y traduce errores a HTTP. El flujo vive en `app/domain/estimation_service.py`, y **cada paso declara qué pasa cuando falla**:
 
 | Paso | Qué hace | Política |
 |---|---|---|
@@ -114,7 +114,7 @@ Errores:
 | 2. Cache lookup | Busca un pedido idéntico | **return on hit** |
 | 3. Render prompt | `render_estimation_prompt(request)` → `(system, user)` | determinístico |
 | 4. LLM + Instructor | `role: "system"` y `role: "user"` separados, exigiendo `EstimationResult` | **fix · retry**: si Pydantic rechaza la respuesta, el modelo la corrige |
-| 5. Output guardrail | `enforce_scope_response` (`app/guardrails/output.py`) | **filter**: degrada a `"Out of scope: ..."` |
+| 5. Output guardrail | `enforce_scope_response` (`app/foundation/guardrails/output.py`) | **filter**: degrada a `"Out of scope: ..."` |
 | 6. Cache write | Guarda el resultado | **solo si es válido** |
 
 ### Streaming parcial
@@ -139,7 +139,7 @@ Guardrails de salida:
 
 ### Guardrail de entrada: moderación, prompt injection y PII
 
-`app/guardrails/input.py` (basado en el del curso) corre tres capas **antes del cache y del LLM**, en los tres endpoints de estimación:
+`app/foundation/guardrails/input.py` (basado en el del curso) corre tres capas **antes del cache y del LLM**, en los tres endpoints de estimación:
 
 | Capa | Cómo | Si falla |
 |---|---|---|
@@ -153,7 +153,7 @@ Va antes del cache para que un pedido malicioso o con datos personales nunca que
 
 ## Observabilidad del wrapper LLM
 
-Cada llamada del wrapper (`app/services/llm_wrapper.py`) devuelve un `LLMCall` con el resultado validado y sus métricas (`LLMCallMetrics`):
+Cada llamada del wrapper (`app/foundation/llm/wrapper.py`) devuelve un `LLMCall` con el resultado validado y sus métricas (`LLMCallMetrics`):
 
 | Campo | Qué es |
 |---|---|
@@ -172,7 +172,7 @@ Las métricas se registran en el log `llm_request_completed`, y los turnos de se
 
 `POST /api/v1/sessions` crea una sesión vacía y devuelve `{"session_id": "<uuid4>"}`. El cliente reenvía ese id en cada petición posterior.
 
-Cada sesión (`app/sessions.py`) separa:
+Cada sesión (`app/generation/conversation/models.py`) separa:
 
 - **Historial** (`ConversationHistory`): el array `messages` que viaja a la API, con ventana deslizante. Un turno es un par user + assistant; se conservan los últimos `MAX_TURNS = 6` (ajustable con `SESSION_MAX_TURNS`) y, al superarlo, se descarta el par más antiguo.
 - **Memoria** (`ProjectMetadata`): hechos del proyecto (nombre, tamaño de equipo, tecnologías, alcance) que se conservan aunque la ventana descarte turnos.
@@ -191,11 +191,11 @@ En cada turno, `history.to_messages_list(project_metadata, build_system_prompt)`
 
 El system prompt no se guarda en la ventana: se regenera en cada turno. Así, un hecho mencionado en el turno 1 sigue llegando al modelo en el turno 10 por el bloque `<project_metadata>`, aunque ese turno ya haya salido de la ventana. Al historial va el texto del usuario con los **nombres** de los adjuntos, no su contenido (que ya quedó destilado en la metadata), y un turno solo se guarda si se completó sin errores.
 
-Las sesiones viven en un diccionario del proceso: se pierden al reiniciar el servicio. Es una decisión consciente para esta fase (ver el docstring de `app/sessions.py`).
+Las sesiones viven en un diccionario del proceso: se pierden al reiniciar el servicio. Es una decisión consciente para esta fase (ver el docstring de `app/generation/conversation/models.py`).
 
 ### Anclas: turnos que no salen de la ventana
 
-La ventana deslizante descarta por **antigüedad**, no por importancia. Un turno donde se firmó el contrato o se fijó el presupuesto no debería perderse por ser viejo. Las anclas (`app/anchors.py`) resuelven eso: un turno anclado, al salir de la ventana, se conserva aparte y sigue viajando al LLM.
+La ventana deslizante descarta por **antigüedad**, no por importancia. Un turno donde se firmó el contrato o se fijó el presupuesto no debería perderse por ser viejo. Las anclas (`app/generation/conversation/compression/anchors.py`) resuelven eso: un turno anclado, al salir de la ventana, se conserva aparte y sigue viajando al LLM.
 
 **Ocho reglas, cero LLM.** Solo se analiza el mensaje del **usuario**; la respuesta del assistant entra por arrastre, porque se ancla el turno completo.
 
@@ -243,7 +243,7 @@ Lo crítico se queda **literal** (ancla), lo demás se **resume** y lo reciente 
 ```
 
 - **El resumen entra como `user`**, no como un segundo `system`: ya hay un system que se regenera en cada turno, y un segundo rompería el contrato. El encabezado entre corchetes le indica al modelo que es contexto.
-- **`append()` ya no recorta.** Solo agrega el turno; el servicio llama justo después a `apply_compression()` (`app/compression.py`), así queda a la vista **cuándo** se paga la llamada al LLM.
+- **`append()` ya no recorta.** Solo agrega el turno; el servicio llama justo después a `apply_compression()` (`app/generation/conversation/compression/policy.py`), así queda a la vista **cuándo** se paga la llamada al LLM.
 - **Un solo resumen por pasada**, rehecho entero a partir del anterior: nada de resumen de resúmenes.
 - **Si solo salen anclas**, se mueven sin llamar al LLM.
 - **Si el summarizer falla**, no se recorta: los turnos quedan en la ventana y se reintenta en el próximo turno (log `summary_failed`). No se pierde información.
@@ -260,7 +260,7 @@ Demo del curso, reproducida en `tests/test_compression.py` (`max_turns=6`, NDA e
 
 ### Tier dinámico: la misma estimación para audiencias distintas
 
-Un solo prompt (`app/prompts/estimation/v2/system.j2`) con un bloque `<audience>` que cambia según el tier. Es Jinja en lugar de cuatro prompts: un arreglo común se hace una sola vez.
+Un solo prompt (`app/foundation/prompts/estimation/v2/system.j2`) con un bloque `<audience>` que cambia según el tier. Es Jinja en lugar de cuatro prompts: un arreglo común se hace una sola vez.
 
 | Tier | Para quién | Cómo cambia la respuesta |
 |---|---|---|
@@ -269,7 +269,7 @@ Un solo prompt (`app/prompts/estimation/v2/system.j2`) con un bloque `<audience>
 | `developer` | Tech lead | Stack, integraciones, riesgo técnico por fase, hasta 6-8 fases |
 | `default` | Audiencia mixta | Equilibrio entre negocio y técnica, sin ajustes |
 
-**Dinámico, no estático.** Si el cliente fijara el tier, fallaría en conversaciones largas: empieza el comercial y termina el CTO. `resolve_tier` (`app/tiers.py`) lo deduce en cada turno a partir del **texto del turno y del `project_metadata`**, no de las anclas. Gana la primera regla que aplica:
+**Dinámico, no estático.** Si el cliente fijara el tier, fallaría en conversaciones largas: empieza el comercial y termina el CTO. `resolve_tier` (`app/generation/conversation/tier_resolver.py`) lo deduce en cada turno a partir del **texto del turno y del `project_metadata`**, no de las anclas. Gana la primera regla que aplica:
 
 | Regla | Tier | Pista |
 |---|---|---|
@@ -304,7 +304,7 @@ Expone cómo se está gestionando la memoria de la sesión, sin el contenido de 
 
 ### `project_metadata` en el system prompt
 
-En cada turno, el system prompt (`app/prompts/estimation/v1/system.j2`) incluye un bloque con los hechos conocidos del proyecto:
+En cada turno, el system prompt (`app/foundation/prompts/estimation/v1/system.j2`) incluye un bloque con los hechos conocidos del proyecto:
 
 ```
 <project_metadata>
@@ -319,7 +319,7 @@ En el primer turno de la sesión (o en `POST /api/v1/estimate`, sin sesión) el 
 
 ### Cómo se actualiza: extractor LLM (decisión)
 
-Después de cada estimación, `app/services/metadata_extractor.py` hace **una segunda llamada al LLM** con su propio prompt (`app/prompts/metadata_extraction/v1/`). Recibe la ficha actual, el contenido del turno (transcripción y adjuntos) y la estimación devuelta, y devuelve la ficha actualizada validada contra `ProjectMetadata` con Instructor.
+Después de cada estimación, `app/generation/conversation/metadata_extractor.py` hace **una segunda llamada al LLM** con su propio prompt (`app/foundation/prompts/metadata_extraction/v1/`). Recibe la ficha actual, el contenido del turno (transcripción y adjuntos) y la estimación devuelta, y devuelve la ficha actualizada validada contra `ProjectMetadata` con Instructor.
 
 | Opción | A favor | En contra |
 |---|---|---|
@@ -339,7 +339,7 @@ Alternativa evaluada para más adelante: pedir los hechos en la **misma** llamad
 
 ### Origen de cada hecho (auditabilidad)
 
-Para poder responder "¿por qué el LLM asumió X?", cada cambio de `project_metadata` se registra con su turno y sus fuentes (`MetadataChange` en `app/sessions.py`):
+Para poder responder "¿por qué el LLM asumió X?", cada cambio de `project_metadata` se registra con su turno y sus fuentes (`MetadataChange` en `app/generation/conversation/models.py`):
 
 ```json
 {"turn": 3, "field": "mentioned_technologies", "action": "added", "value": "Stripe",
@@ -374,7 +374,7 @@ JSON y archivos no pueden viajar en el mismo body, por eso los campos tipados ll
 
 ### Adjuntos: los dos caminos, elegidos por documento
 
-El servicio implementa **los dos caminos** y un **router** (`app/attachments/router.py`) decide, documento por documento, cuál usar.
+El servicio implementa **los dos caminos** y un **router** (`app/foundation/attachments/router.py`) decide, documento por documento, cuál usar.
 
 | Camino | Herramienta | Cuándo |
 |---|---|---|
@@ -425,7 +425,7 @@ El mensaje `user` no se arma concatenando strings, sino como una **lista de bloq
 
 | Pieza | Rol |
 |---|---|
-| `AttachmentProcessor` (`app/attachments/__init__.py`) | Interfaz: recibe el archivo crudo y devuelve `content_parts` |
+| `AttachmentProcessor` (`app/foundation/attachments/__init__.py`) | Interfaz: recibe el archivo crudo y devuelve `content_parts` |
 | `LocalTextExtractor` | Camino B: devuelve un bloque `text` con el separador |
 | `build_user_content` | Arma el mensaje `user` con el prompt y los bloques de cada adjunto, sin saber de qué camino vienen |
 | `generate_structured_from_messages` (`llm_wrapper`) | Recibe el array `messages` completo, con `content` como string o como lista de bloques |
@@ -438,14 +438,14 @@ El mensaje `user` no se arma concatenando strings, sino como una **lista de bloq
 | Rol | Qué hace | Dónde |
 |---|---|---|
 | **Actor** | Produce un borrador; no decide si vale | El mismo pipeline de `/estimate` |
-| **Critic** | Audita y señala defectos; no reescribe | `app/services/critic.py`, `app/prompts/critic/v1/` |
-| **Boss** | Decide qué hacer con la auditoría | `app/services/boss.py` |
+| **Critic** | Audita y señala defectos; no reescribe | `app/generation/agentic/critic.py`, `app/foundation/prompts/critic/v1/` |
+| **Boss** | Decide qué hacer con la auditoría | `app/generation/agentic/boss.py` |
 
 Evita los dos fallos del patrón: el **bucle infinito** (el crítico siempre encuentra algo; el Boss pone el límite `BOSS_MAX_ITERATIONS=3` y el plan B) y el **sesgo de confirmación** (con crítica en texto libre el actor se justifica; con crítica estructurada sabe qué campo rehacer).
 
 **Actor: la pieza que ya teníamos, con otro contrato.** No hay código nuevo de actor. El prompt `estimation/v3` es la v2 más un bloque `<critic_feedback>` en `user.j2` que Jinja agrega solo cuando hay feedback: cero ramas en Python. Orden del turno: guardrail de entrada → tier → prompt → LLM → guardrail de salida (en cada borrador) → metadata → historial + compresión. A la sesión llega solo el resultado final: los borradores son de usar y tirar.
 
-**Critic: feedback estructurado, nunca texto libre.** `CriticFeedback` (`app/schemas/critic.py`) tiene un veredicto (`accept`, `needs_iteration`, `reject`) e issues con `category` (7: `math_error`, `hallucination`, `scope_mismatch`, `phase_imbalance`, `missing_assumption`, `unrealistic_estimate`, `tier_mismatch`), `severity`, `field_path` (`phases[2].cost_eur`) y `suggested_fix`. Iterar exige al menos un issue critical o major: por detalles menores no se gasta otra llamada. Si el crítico falla, devuelve `accept` con `confidence_in_review=0` y el log `critic_failed_fallback_accept` lo delata. `CRITIC_MODEL` permite un modelo distinto (vacío = `LLM_MODEL`).
+**Critic: feedback estructurado, nunca texto libre.** `CriticFeedback` (`app/domain/schemas/critic.py`) tiene un veredicto (`accept`, `needs_iteration`, `reject`) e issues con `category` (7: `math_error`, `hallucination`, `scope_mismatch`, `phase_imbalance`, `missing_assumption`, `unrealistic_estimate`, `tier_mismatch`), `severity`, `field_path` (`phases[2].cost_eur`) y `suggested_fix`. Iterar exige al menos un issue critical o major: por detalles menores no se gasta otra llamada. Si el crítico falla, devuelve `accept` con `confidence_in_review=0` y el log `critic_failed_fallback_accept` lo delata. `CRITIC_MODEL` permite un modelo distinto (vacío = `LLM_MODEL`).
 
 **Boss: tres salidas.**
 
@@ -722,30 +722,27 @@ La exclusión del Excel, la cuarentena, la regla del dedup y el modelo en españ
 
 ## Estructura
 
+Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
+
 ```
 estimador-cag/
 ├── app/
-│   ├── main.py                       # App FastAPI y middleware de logs HTTP
-│   ├── config.py                     # Configuración leída desde .env
-│   ├── logging_config.py             # Configuración de structlog
-│   ├── schemas/
-│   │   └── estimation.py             # Contrato Pydantic: request, result, response y enums
-│   ├── routers/
-│   │   └── estimations.py            # Endpoint POST /api/v1/estimate
-│   ├── prompts/
-│   │   ├── loader.py                 # Renderiza los prompts Jinja2 por versión
-│   │   └── estimation/v1/            # Plantillas system.j2, user.j2 y examples.j2
-│   ├── services/
-│   │   ├── estimation.py             # Caso de uso: pipeline de 6 pasos con sus políticas
-│   │   └── llm_wrapper.py            # Instructor + LiteLLM: la llamada al modelo
-│   ├── guardrails/
-│   │   └── output.py                 # enforce_scope_response (política filter)
-│   └── cache/
-│       └── exact.py                  # Caché exact-match (LRU en memoria)
-├── streamlit_app.py                  # Cliente: formulario y visualización de los datos
-├── tests/                            # Tests de schemas, prompts, servicio, API, cliente y estructura
-├── .github/workflows/ci.yml          # Pipeline de CI
-├── .env.example                      # Plantilla de variables de entorno
+│   ├── main.py, config.py, logging_config.py
+│   ├── api/                 # Routers HTTP: estimations, sessions, ingestion
+│   ├── domain/              # Casos de uso (estimación con y sin sesión) y schemas
+│   ├── generation/
+│   │   ├── cag/             # Caché exact-match
+│   │   ├── conversation/    # Sesiones, compresión (resumen + anclas), tier, metadata
+│   │   ├── agentic/         # Actor-Critic-Boss
+│   │   └── rag/             # Embeddings y similitud coseno
+│   ├── foundation/          # LLM (wrapper, métricas), prompts, guardrails, adjuntos
+│   └── ingestion/           # Catálogo, Document, parsers, limpieza, PII (Sesión 6)
+├── data/                    # Datos de ejemplo y catálogo de fuentes
+├── evals/                   # Golden dataset, métricas, runner y stress test
+├── scripts/                 # Pre-flight, demos y compare
+├── streamlit_app.py         # Cliente
+├── tests/
+├── ARCHITECTURE.md
 └── pyproject.toml
 ```
 

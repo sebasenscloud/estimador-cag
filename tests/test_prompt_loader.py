@@ -3,18 +3,18 @@ import re
 import pytest
 from jinja2 import UndefinedError
 
-from app.prompts import loader
-from app.prompts.loader import (
-    PromptVersionNotFoundError,
-    available_versions,
-    render_estimation_prompt,
-)
-from app.schemas import (
+from app.domain.schemas import (
     DetailLevel,
     EstimationRequest,
     EstimationResult,
     OutputFormat,
     ProjectType,
+)
+from app.foundation.prompts import loader
+from app.foundation.prompts.loader import (
+    PromptVersionNotFoundError,
+    available_versions,
+    render_estimation_prompt,
 )
 
 REQUEST = EstimationRequest(

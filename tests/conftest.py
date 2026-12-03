@@ -3,10 +3,10 @@ import re
 import pytest
 
 from app.config import settings
-from app.rag import embedding
-from app.schemas import EstimationResult, LLMCallMetrics
-from app.services import llm_wrapper
-from app.services.llm_wrapper import LLMCall
+from app.domain.schemas import EstimationResult, LLMCallMetrics
+from app.foundation.llm import wrapper as llm_wrapper
+from app.foundation.llm.wrapper import LLMCall
+from app.generation.rag.embedding import embedder as embedding
 
 
 def llm_call(result, purpose: str = "estimation") -> LLMCall:
@@ -52,7 +52,7 @@ def fake_summarizer(monkeypatch):
 
     Los tests que necesitan otro comportamiento lo reemplazan con monkeypatch.
     """
-    from app import compression
+    from app.generation.conversation.compression import policy as compression
 
     def summarize(system_prompt, user_message, response_model, **kwargs):
         numbers = re.findall(r'<turno numero="(\d+)">', user_message)

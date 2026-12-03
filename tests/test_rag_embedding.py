@@ -6,14 +6,14 @@ from types import SimpleNamespace
 import pytest
 
 from app.config import settings
-from app.rag import embedding
-from app.rag.embedding import (
+from app.generation.rag.analysis.similarity import cosine_similarity, percentile
+from app.generation.rag.embedding import embedder as embedding
+from app.generation.rag.embedding.embedder import (
     BATCH_SIZE,
     MissingOpenAIKeyError,
     OpenAIEmbedder,
     estimated_cost_usd,
 )
-from app.rag.similarity import cosine_similarity, percentile
 from scripts import compare
 
 

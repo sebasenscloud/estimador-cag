@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.sessions import (
+from app.generation.conversation.models import (
     MAX_TURNS,
     ConversationHistory,
     ProjectMetadata,
@@ -142,8 +142,8 @@ def test_post_sessions_returns_a_new_uuid4_session_id():
 
     from fastapi.testclient import TestClient
 
+    from app.generation.conversation.models import session_store
     from app.main import app
-    from app.sessions import session_store
 
     client = TestClient(app)
     first = client.post("/api/v1/sessions")
@@ -158,7 +158,7 @@ def test_post_sessions_returns_a_new_uuid4_session_id():
 
 
 def test_diff_metadata_detects_set_changed_added_and_removed():
-    from app.sessions import diff_metadata
+    from app.generation.conversation.models import diff_metadata
 
     before = ProjectMetadata(
         project_name="Turnito",
@@ -181,7 +181,7 @@ def test_diff_metadata_detects_set_changed_added_and_removed():
 
 
 def test_unchanged_metadata_produces_no_changes():
-    from app.sessions import diff_metadata
+    from app.generation.conversation.models import diff_metadata
 
     same = ProjectMetadata(project_name="Turnito")
 

@@ -1,7 +1,7 @@
 """Sanity check de embeddings: similitud coseno entre dos textos.
 
 Embebe dos textos con text-embedding-3-small y calcula la similitud coseno a
-mano (app/rag/similarity.py, solo stdlib). Sirve para ganar intuición antes de
+mano (app/generation/rag/analysis/similarity.py, solo stdlib). Sirve para ganar intuición antes de
 chunkear: ¿qué tan "cerca" quedan dos frases que dicen lo mismo con otras
 palabras? Cuesta fracciones de centavo.
 
@@ -15,8 +15,8 @@ Portado de scripts/compare.py del curso.
 import argparse
 import sys
 
-from app.rag.embedding import MissingOpenAIKeyError, OpenAIEmbedder
-from app.rag.similarity import cosine_similarity
+from app.generation.rag.analysis.similarity import cosine_similarity
+from app.generation.rag.embedding.embedder import MissingOpenAIKeyError, OpenAIEmbedder
 
 
 def main(argv: list[str] | None = None) -> int:

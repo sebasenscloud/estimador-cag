@@ -1,13 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app import compression
-from app.compression import apply_compression
 from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.foundation.llm.wrapper import LLMProviderError
+from app.generation.conversation.compression import policy as compression
+from app.generation.conversation.compression.policy import apply_compression
+from app.generation.conversation.models import ConversationHistory, session_store
 from app.main import app
-from app.services import session_estimation
-from app.services.llm_wrapper import LLMProviderError
-from app.sessions import ConversationHistory, session_store
 from tests.conftest import llm_call
 
 client = TestClient(app)

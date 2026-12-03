@@ -33,10 +33,10 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
+from app.domain.schemas import EstimationResult
+from app.domain.schemas.estimation import OUT_OF_SCOPE_PREFIX
+from app.generation.conversation.models import session_store
 from app.main import app
-from app.schemas import EstimationResult
-from app.schemas.estimation import OUT_OF_SCOPE_PREFIX
-from app.sessions import session_store
 from evals.dataset import GoldenCase, load_dataset
 from evals.metrics import MetricResult, run_all_metrics
 

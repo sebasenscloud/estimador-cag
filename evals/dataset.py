@@ -22,7 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas import DetailLevel, OutputFormat, ProjectType
+from app.domain.schemas import DetailLevel, OutputFormat, ProjectType
 
 TierStr = Literal["auto", "executive", "pm", "developer", "default"]
 

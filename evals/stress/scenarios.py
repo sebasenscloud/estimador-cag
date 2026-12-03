@@ -21,7 +21,7 @@ Cada escenario apunta a una falla distinta del CAG:
 from dataclasses import dataclass, field
 from typing import Literal
 
-from app.schemas import DetailLevel, OutputFormat, ProjectType
+from app.domain.schemas import DetailLevel, OutputFormat, ProjectType
 from evals.stress.metrics import FactField
 
 

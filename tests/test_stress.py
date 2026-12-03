@@ -3,9 +3,9 @@ import csv
 import pytest
 from fastapi.testclient import TestClient
 
+from app.domain import session_estimation_service as session_estimation
+from app.domain.schemas import TurnObservation
 from app.main import app
-from app.schemas import TurnObservation
-from app.services import session_estimation
 from evals.stress import run as runner
 from evals.stress.metrics import (
     CostBudgetMetric,

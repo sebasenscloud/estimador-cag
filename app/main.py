@@ -3,9 +3,9 @@ import time
 import structlog
 from fastapi import FastAPI, Request
 
+from app.api import estimations, ingestion, sessions
 from app.config import settings
 from app.logging_config import configure_logging
-from app.routers import estimations, ingestion, sessions
 
 configure_logging(settings.log_level, json_logs=settings.app_env == "production")
 logger = structlog.get_logger()

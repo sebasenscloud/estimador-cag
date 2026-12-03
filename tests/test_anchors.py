@@ -1,18 +1,22 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app import anchors
-from app.anchors import (
+from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.foundation.llm.wrapper import LLMProviderError
+from app.generation.conversation.compression import anchors
+from app.generation.conversation.compression.anchors import (
     AnchorMatch,
     _AnchorClassification,
     detect_anchor,
     detect_anchor_heuristic,
 )
-from app.config import settings
+from app.generation.conversation.models import (
+    ConversationHistory,
+    ProjectMetadata,
+    session_store,
+)
 from app.main import app
-from app.services import session_estimation
-from app.services.llm_wrapper import LLMProviderError
-from app.sessions import ConversationHistory, ProjectMetadata, session_store
 from tests.conftest import llm_call
 
 client = TestClient(app)

@@ -1,15 +1,15 @@
 import pytest
 
 from app.config import settings
-from app.schemas import (
+from app.domain import estimation_service as estimation
+from app.domain.schemas import (
     DetailLevel,
     EstimationRequest,
     EstimationResult,
     OutputFormat,
     ProjectType,
 )
-from app.services import estimation
-from app.services.llm_wrapper import InvalidLLMOutputError
+from app.foundation.llm.wrapper import InvalidLLMOutputError
 from tests.conftest import llm_call
 
 REQUEST = EstimationRequest(

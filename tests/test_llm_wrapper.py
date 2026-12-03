@@ -6,8 +6,8 @@ import pytest
 from instructor.core.exceptions import InstructorRetryException
 
 from app.config import settings
-from app.schemas import EstimationResult
-from app.services import llm_wrapper
+from app.domain.schemas import EstimationResult
+from app.foundation.llm import wrapper as llm_wrapper
 
 SYSTEM_PROMPT = "Sos un estimador experto de proyectos de software."
 USER_MESSAGE = "<descripcion>App de turnos con login y calendario.</descripcion>"

@@ -2,11 +2,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.domain import estimation_service as estimation
+from app.domain.schemas import (
+    EstimationRequest,
+    EstimationResult,
+    EstimationStreamEvent,
+)
+from app.foundation.llm.wrapper import InvalidLLMOutputError, LLMProviderError
+from app.foundation.prompts.loader import render_estimation_prompt
 from app.main import app
-from app.prompts.loader import render_estimation_prompt
-from app.schemas import EstimationRequest, EstimationResult, EstimationStreamEvent
-from app.services import estimation
-from app.services.llm_wrapper import InvalidLLMOutputError, LLMProviderError
 from tests.conftest import llm_call
 
 client = TestClient(app)

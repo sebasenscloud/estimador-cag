@@ -3,14 +3,15 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.domain.schemas import DetailLevel, EstimationRequest, OutputFormat, ProjectType
+from app.domain.schemas.critic import CriticFeedback, CriticIssue
+from app.foundation.llm.wrapper import LLMProviderError
+from app.foundation.prompts.loader import render_estimation_prompt
+from app.generation.agentic import boss
+from app.generation.agentic import critic as critic_service
+from app.generation.conversation.models import ProjectMetadata, session_store
 from app.main import app
-from app.prompts.loader import render_estimation_prompt
-from app.schemas import DetailLevel, EstimationRequest, OutputFormat, ProjectType
-from app.schemas.critic import CriticFeedback, CriticIssue
-from app.services import boss, session_estimation
-from app.services import critic as critic_service
-from app.services.llm_wrapper import LLMProviderError
-from app.sessions import ProjectMetadata, session_store
 from tests.conftest import llm_call
 
 client = TestClient(app)
