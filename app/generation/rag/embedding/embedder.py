@@ -21,6 +21,7 @@ import structlog
 from openai import OpenAI, RateLimitError
 
 from app.config import settings
+from app.generation.rag.schemas import Chunk, EmbeddedChunk
 
 logger = structlog.get_logger()
 
@@ -75,6 +76,14 @@ class OpenAIEmbedder:
                 latency_ms=round((time.perf_counter() - began) * 1000, 1),
             )
         return vectors
+
+    def embed_many(self, chunks: Sequence[Chunk]) -> list[EmbeddedChunk]:
+        """Cada chunk con su vector, en el mismo orden."""
+        vectors = self.embed_texts([chunk.text for chunk in chunks])
+        return [
+            EmbeddedChunk(**chunk.model_dump(), embedding=vector)
+            for chunk, vector in zip(chunks, vectors, strict=True)
+        ]
 
     def _create(self, texts: list[str]) -> list[list[float]]:
         kwargs = {"model": self.model, "input": texts}

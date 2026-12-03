@@ -830,6 +830,7 @@ dependencies = [
     { name = "spacy" },
     { name = "streamlit" },
     { name = "structlog" },
+    { name = "tiktoken" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -865,6 +866,7 @@ requires-dist = [
     { name = "spacy", specifier = ">=3.7,<3.9" },
     { name = "streamlit", specifier = ">=1.66.1" },
     { name = "structlog", specifier = ">=26.1.0" },
+    { name = "tiktoken", specifier = ">=0.7" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]
 

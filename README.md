@@ -720,6 +720,39 @@ Diferencias con el curso: almacén en memoria (se pierde al reiniciar); si dos d
 
 La exclusión del Excel, la cuarentena, la regla del dedup y el modelo en español tienen su motivo, y está escrito en el repo: eso es data-driven AI. La madurez documental marca el techo de precisión: un RAG directo sobre los documentos tal cual ronda el 60%; catálogo, Document común, limpieza, validación y PII lo llevan hacia el 80%. **Sesión 7:** chunking, embeddings y espacio vectorial (pgvector).
 
+## Sesión 7: chunking y embeddings
+
+De los datos preparados a vectores. Referencia: rama `session_07_live` del curso. Desde esta sesión `app/` está organizado en capas ([ARCHITECTURE.md](ARCHITECTURE.md)) y el RAG vive en `app/generation/rag/`. Los vectores se calculan en memoria y vuelven por HTTP: la persistencia en pgvector y el retriever son de la Sesión 8.
+
+**Embeddings con OpenAI.** Anthropic no tiene API de embeddings, así que este paso usa `text-embedding-3-small` (1536 dimensiones, USD 0,02 por millón de tokens) con `OPENAI_API_KEY`. Sin la clave, los endpoints de embeddings responden 503 con el motivo; el resto del servicio sigue igual.
+
+### Paso 1 · Embedder y similitud coseno
+
+- `generation/rag/embedding/embedder.py` (`OpenAIEmbedder`): manda los textos **por lotes** (100 por llamada, no una llamada por chunk), reintenta con backoff solo ante rate limit y acepta `dimensions` para recortar el vector (Matryoshka: 768 ocupa la mitad con poca pérdida).
+- `generation/rag/analysis/similarity.py`: `cosine_similarity` **a mano con `math`**, sin numpy: producto punto dividido por el producto de las normas. Mide el ángulo entre vectores, no su largo.
+- `scripts/compare.py`: sanity check entre dos textos.
+
+```bash
+uv run python -m scripts.compare --text-a "OAuth 2.0 authentication backend for fintech" \
+                                 --text-b "JWT-based authorization service for banking app"
+```
+
+### Paso 2 · Pipeline de embeddings
+
+**Datos** (del curso): `data/budgets_sample.json` tiene 17 presupuestos históricos normalizados, cada uno con sus componentes (horas, complejidad, stack); `data/test_queries.json`, las consultas para comparar estrategias en el paso 3. Los schemas (`generation/rag/schemas.py`) validan sectores y complejidad con `Literal` cerrados: un sector mal escrito falla fuerte en lugar de colarse en la metadata.
+
+**Chunker estructural** (`generation/rag/chunking/structural.py`): **confiar en la estructura del documento**, un componente = un chunk, sin cortes por tamaño ni solapamiento. A cada chunk se le antepone un **encabezado con el contexto del presupuesto** (proyecto, sector, año, tecnología principal): sin él, «Authentication backend» pierde de qué cliente y sector es, y textos cortos y genéricos quedan engañosamente cerca en el espacio vectorial. La metadata filtrable (`budget_id`, sector, horas, complejidad) **viaja con el chunk pero no se embebe**. Los tokens se cuentan con `tiktoken` (`cl100k_base`, el tokenizer del modelo de embeddings), igual para todas las estrategias.
+
+Con los datos de ejemplo: 17 presupuestos → **60 chunks, 5.970 tokens: embeberlos todos cuesta USD 0,00012**.
+
+```bash
+curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: application/json' \
+     -d "{\"budgets\": $(cat data/budgets_sample.json)}"
+# → {chunks: [{chunk_id, text, metadata, token_count, embedding: [1536 floats]}], stats: {...}}
+```
+
+Diferencias con el curso: prefijo `/api/v1` como el resto de la API; sin `OPENAI_API_KEY` responde 503 con el motivo (el curso, 500 genérico), y si falla la API de embeddings, 502.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -784,7 +817,7 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `LLM_MODEL` | Modelo en formato LiteLLM `<proveedor>/<modelo>` | `anthropic/claude-haiku-4-5` / `openai/gpt-4o-mini` |
 | `LLM_MAX_RETRIES` | Reintentos de Instructor si la respuesta no cumple el schema | `3` |
 | `ANTHROPIC_API_KEY` | API key de Anthropic | `sk-ant-...` |
-| `OPENAI_API_KEY` | API key de OpenAI | `sk-...` |
+| `OPENAI_API_KEY` | API key de OpenAI: embeddings de la Sesión 7 (`text-embedding-3-small`), moderación del guardrail de entrada y modelos `openai/...` | `sk-...` |
 | `APP_ENV` | Entorno; con `production` los logs salen en JSON | `development` |
 | `LOG_LEVEL` | Nivel de logs | `info` |
 | `MAX_TOKENS` | Largo máximo de la respuesta | `16000` |

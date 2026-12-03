@@ -1,0 +1,85 @@
+"""Modelos Pydantic del pipeline de embeddings.
+
+Entrada: el presupuesto histórico normalizado (un presupuesto con su lista de
+componentes, `data/budgets_sample.json`). Salida: chunks listos para embeber
+y, ya embebidos, sus vectores y estadísticas.
+
+`Sector` y `Complexity` son Literal cerrados: un error de tipeo o un sector
+inesperado falla fuerte en la validación en lugar de colarse en la metadata.
+
+Portado de app/generation/rag/schemas.py del curso (session_07_live).
+"""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+Sector = Literal["finance", "ecommerce", "healthcare", "industrial"]
+Complexity = Literal["low", "medium", "high"]
+
+
+class ClientMetadata(BaseModel):
+    """De quién es el presupuesto. Viaja como contexto filtrable, no se embebe."""
+
+    name: str
+    sector: Sector
+    country: str
+
+
+class BudgetComponent(BaseModel):
+    """Una línea del presupuesto histórico."""
+
+    component_id: str = Field(
+        description="Id estable dentro del presupuesto, ej. 'AUTH-001'."
+    )
+    name: str
+    description: str
+    tech_stack: list[str] = Field(default_factory=list)
+    estimated_hours: int = Field(ge=0)
+    complexity: Complexity
+    dependencies: list[str] = Field(default_factory=list)
+
+
+class Budget(BaseModel):
+    budget_id: str = Field(description="Id estable, ej. 'BUD-2024-014'.")
+    client_metadata: ClientMetadata
+    project_summary: str
+    main_technology: str
+    year: int = Field(ge=2000, le=2100)
+    total_estimated_hours: int = Field(ge=0)
+    components: list[BudgetComponent] = Field(min_length=1)
+
+
+class Chunk(BaseModel):
+    """Un fragmento listo para embeber.
+
+    `text` es lo que se manda a la API de embeddings; `metadata` son campos
+    filtrables que viajan con el chunk pero NO se embeben.
+    """
+
+    chunk_id: str = Field(description="Id trazable: '{budget_id}::{component_id}'.")
+    text: str
+    metadata: dict = Field(default_factory=dict)
+    token_count: int = Field(ge=0, description="Tokens de `text` (tiktoken).")
+
+
+class EmbeddedChunk(Chunk):
+    embedding: list[float] = Field(description="Vector denso (1536 dims en -3-small).")
+
+
+class IngestRequest(BaseModel):
+    """Body de POST /api/v1/embeddings/ingest."""
+
+    budgets: list[Budget] = Field(min_length=1)
+
+
+class IngestStats(BaseModel):
+    total_budgets: int = Field(ge=0)
+    total_chunks: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    estimated_cost_usd: float = Field(ge=0.0)
+
+
+class IngestResponse(BaseModel):
+    chunks: list[EmbeddedChunk]
+    stats: IngestStats
