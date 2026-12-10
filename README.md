@@ -955,6 +955,29 @@ uv run python -m scripts.measure_baseline_s08 && uv run python -m scripts.report
 
 **Hallazgo propio: el planificador no usaba el índice.** Recién creado, incluso la consulta con `<=>` hacía sequential scan (`idx_scan = 0`). Con `enable_seqscan = off` el índice funcionaba (46 ms), así que el problema era la estimación de costos: cada vector de 1536 dimensiones ocupa ~6 KB y Postgres lo guarda en **TOAST**, fuera de la tabla principal (11 MB de tabla contra 238 MB de TOAST). El planificador estimaba el sequential scan sobre esos 11 MB, sin el costo de leer los vectores, y le parecía más barato que el índice. La corrección es **`random_page_cost = 1.1`** en el `docker-compose`: el default (4) modela discos mecánicos; en SSD lo estándar es ~1,1, y con ese valor el planificador elige el HNSW. El índice vive solo en la base (se crea con el snippet, como en el vivo del curso).
 
+### Vivo · bloque 3: barrido de `ef_search` y un hallazgo (nodos inalcanzables)
+
+```bash
+uv run python -m scripts.sweep_ef_search_s08          # recall@5
+uv run python -m scripts.sweep_ef_search_s08 --k 10   # recall@10
+```
+
+HNSW es **aproximado**: no garantiza devolver los k vecinos exactos. `hnsw.ef_search` es cuántos candidatos explora cada búsqueda (default 40): más candidatos, más recall y más latencia. El script toma como **verdad de fondo** un sequential scan forzado (`SET LOCAL enable_indexscan = off`, exacto por definición), barre `ef_search` en 10, 20, 40, 80, 120 y 200, y marca con ★ el valor más chico con recall a menos de 0,005 del mejor.
+
+**Lo que esperábamos:** el recall sube con `ef_search` hasta saturar y la latencia sigue creciendo; se elige el codo de la curva.
+
+**Lo que salió:** recall **0,960 plano** en todos los valores (con k=5 y k=10) y latencias de 3 a 6 ms. La curva no tiene codo porque el problema no era de exploración. Investigando:
+
+1. La consulta del monolito pierde siempre su mejor resultado: el chunk real 54 («Anti-corruption layer to legacy channels», distancia 0,5617). El índice devuelve los cinco sintéticos que le siguen (0,5905 en adelante), **incluso con `ef_search = 1000`**, el máximo.
+2. **Nodos inalcanzables:** buscando cada chunk real con **su propio vector** (debería volver él mismo, a distancia 0), **39 de 60 no se encuentran** con `ef_search = 40`, y 20 siguen sin encontrarse con 1000 (`scripts/sql_s08/06_reachability.sql`). El índice devuelve un sintético a ~0,25.
+3. Los vectores están sanos (norma 1, 1536 dimensiones). Un índice con `m = 32, ef_construction = 256` casi no mejora (35 inalcanzables) y tarda el doble en construirse (58 s).
+
+**Explicación probable** (no confirmada del todo): los 30.000 sintéticos salen de 5 plantillas con pocos rellenos, son casi duplicados y forman un bloque muy denso, 500 veces más grande que el corpus real. Al construir el grafo, cada nodo se queda con sus vecinos más cercanos y se poda el resto: las conexiones **hacia** los nodos reales, más lejanos, se sacrifican a favor de sintéticos casi idénticos. Los nodos reales quedan sin aristas de entrada y la búsqueda no llega a ellos. Es un fenómeno conocido de HNSW (nodos inalcanzables), agravado por una distribución de datos que no se parece a la real.
+
+**La lección de operación:** un índice puede ser rápido y **perder los mejores resultados sin ningún aviso**. Por eso el recall se mide sobre **consultas y datos reales**, contra búsqueda exacta, y no solo la latencia; y por eso un corpus sintético para pruebas de carga tiene que parecerse en distribución al real. Para seguir midiendo `ef_search` con sentido haría falta un corpus sintético más variado (o un corpus real grande). Las mediciones de este tipo quedaron empaquetadas en **pgvector-health**, una herramienta aparte y reutilizable (proyecto propio, sin dependencias con el estimador): CLI e interfaz web local que miden el inventario de índices, si el planificador usa el índice, los nodos inalcanzables y el recall con barrido de `ef_search`, con recomendaciones. Sobre esta base, con la muestra de los 60 chunks reales, confirma el hallazgo: 39 inalcanzables y recall@5 de 0,43 a 0,68 con `ef_search` de 10 a 400 (una muestra al azar, casi toda sintética, da 0,99).
+
+Al terminar el vivo, los sintéticos se borran (`DELETE FROM documents WHERE document_type = 'synthetic_test';`) y se reconstruye el índice.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
