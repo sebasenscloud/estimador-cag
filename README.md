@@ -819,6 +819,29 @@ docker compose exec postgres psql -U estimator -d estimator -c "SELECT version()
 
 Dependencias nuevas: SQLAlchemy 2, `asyncpg` (el driver async que recomienda SQLAlchemy para Postgres), `pgvector` (registra el tipo `vector` en SQLAlchemy y expone `cosine_distance`, `l2_distance` y `max_inner_product`) y Alembic (migraciones).
 
+### Paso 2 · Alembic (migraciones async)
+
+El esquema de la base se versiona como código: cada cambio es una migración en `alembic/versions/` con `upgrade()` y `downgrade()`, y `alembic upgrade head` deja cualquier base (la tuya, la CI, producción) en la última versión, registrada en la tabla `alembic_version`.
+
+```bash
+uv run alembic upgrade head      # aplicar las migraciones
+uv run alembic current           # en qué versión está la base
+uv run alembic check             # ¿los modelos ORM coinciden con la base?
+```
+
+Se inicializó con la plantilla async (`alembic init -t async`, driver `asyncpg`; SQLAlchemy necesita `greenlet` para su motor async, por eso la dependencia es `sqlalchemy[asyncio]`). Dos ajustes en `alembic/env.py`: la URL sale de `DATABASE_URL` (la misma configuración que la app, no un valor fijo en `alembic.ini`), y se registra el tipo `vector` de pgvector en el dialecto; sin eso, al leer la base Alembic no reconoce las columnas vectoriales y `alembic check` genera migraciones incoherentes. `target_metadata` es la metadata de los modelos ORM (`app/generation/rag/store/models.py`, sobre la `Base` de `app/foundation/persistence/database.py`).
+
+### Paso 3 · Esquema: documents + chunks
+
+La migración `0001_initial_schema` activa la extensión `vector` y crea dos tablas con los nombres del enunciado:
+
+| Tabla | Columnas | Índices |
+|---|---|---|
+| `documents` | `id`, `source_path`, `document_type`, `ingested_at`, `metadata` JSONB | `ix_documents_source_path` |
+| `chunks` | `id`, `document_id` → `documents.id` `ON DELETE CASCADE`, `chunk_type`, `content`, `embedding vector(1536)` (nullable), `metadata` JSONB, `created_at` | `ix_chunks_document_id`, `ix_chunks_chunk_type`, `ix_chunks_metadata_gin` (GIN) |
+
+`alembic check` confirma que los modelos ORM y la migración coinciden («No new upgrade operations detected»), y la migración se puede revertir (`alembic downgrade base`). Como la CI no tiene Postgres, los tests revisan los modelos y el SQL que genera la migración en modo offline (`alembic upgrade --sql`), incluido que **no** haya índice vectorial. En los modelos el atributo se llama `metadata_` porque `metadata` está reservado en la clase declarativa de SQLAlchemy; la columna sí se llama `metadata`.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
