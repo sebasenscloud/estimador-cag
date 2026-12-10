@@ -68,18 +68,21 @@ class EmbeddedChunk(Chunk):
 
 
 class IngestRequest(BaseModel):
-    """Body de POST /api/v1/embeddings/ingest."""
+    """Body de POST /api/v1/embeddings/ingest (Sesión 8): UN presupuesto."""
 
-    budgets: list[Budget] = Field(min_length=1)
-
-
-class IngestStats(BaseModel):
-    total_budgets: int = Field(ge=0)
-    total_chunks: int = Field(ge=0)
-    total_tokens: int = Field(ge=0)
-    estimated_cost_usd: float = Field(ge=0.0)
+    source_path: str = Field(
+        min_length=1,
+        max_length=500,
+        description="De dónde viene el documento; identifica duplicados (409).",
+    )
+    document_type: str = Field(default="historical_budget", min_length=1, max_length=50)
+    content: Budget = Field(description="El JSON completo del presupuesto.")
 
 
 class IngestResponse(BaseModel):
-    chunks: list[EmbeddedChunk]
-    stats: IngestStats
+    """Respuesta 200: identificadores y métricas, ya no los vectores."""
+
+    document_id: int
+    chunks_created: int = Field(ge=0)
+    embedding_dimension: int = Field(ge=0)
+    ingestion_time_ms: int = Field(ge=0)

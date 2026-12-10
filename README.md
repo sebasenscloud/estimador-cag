@@ -745,11 +745,7 @@ uv run python -m scripts.compare --text-a "OAuth 2.0 authentication backend for 
 
 Con los datos de ejemplo: 17 presupuestos → **60 chunks, 5.970 tokens: embeberlos todos cuesta USD 0,00012**.
 
-```bash
-curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: application/json' \
-     -d "{\"budgets\": $(cat data/budgets_sample.json)}"
-# → {chunks: [{chunk_id, text, metadata, token_count, embedding: [1536 floats]}], stats: {...}}
-```
+En la Sesión 7 `POST /api/v1/embeddings/ingest` recibía una lista de presupuestos y devolvía los chunks con sus vectores; desde la Sesión 8 persiste un presupuesto por request en pgvector (ver «Paso 4 · Ingesta persistente»).
 
 Diferencias con el curso: prefijo `/api/v1` como el resto de la API; sin `OPENAI_API_KEY` responde 503 con el motivo (el curso, 500 genérico), y si falla la API de embeddings, 502.
 
@@ -841,6 +837,28 @@ La migración `0001_initial_schema` activa la extensión `vector` y crea dos tab
 | `chunks` | `id`, `document_id` → `documents.id` `ON DELETE CASCADE`, `chunk_type`, `content`, `embedding vector(1536)` (nullable), `metadata` JSONB, `created_at` | `ix_chunks_document_id`, `ix_chunks_chunk_type`, `ix_chunks_metadata_gin` (GIN) |
 
 `alembic check` confirma que los modelos ORM y la migración coinciden («No new upgrade operations detected»), y la migración se puede revertir (`alembic downgrade base`). Como la CI no tiene Postgres, los tests revisan los modelos y el SQL que genera la migración en modo offline (`alembic upgrade --sql`), incluido que **no** haya índice vectorial. En los modelos el atributo se llama `metadata_` porque `metadata` está reservado en la clase declarativa de SQLAlchemy; la columna sí se llama `metadata`.
+
+### Paso 4 · Ingesta persistente: `POST /api/v1/embeddings/ingest`
+
+El endpoint deja de devolver chunks y vectores: **persiste un presupuesto** y devuelve identificadores y métricas.
+
+```bash
+curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: application/json' -d '{
+  "source_path": "data/budgets_sample.json#BUD-2024-001",
+  "document_type": "historical_budget",
+  "content": { ...el JSON completo del presupuesto... }
+}'
+# 200 → {"document_id": 1, "chunks_created": 4, "embedding_dimension": 1536, "ingestion_time_ms": 2528}
+# 409 → {"detail": "Document already ingested", "document_id": 1}   (mismo source_path)
+```
+
+`RagIngestService` (`app/generation/rag/ingest_service.py`) hace todo **dentro de una sola sesión async y una sola transacción**: verifica que el `source_path` no exista (si existe, 409 con el id), crea la fila en `documents` (flush: ya tiene id, sin commit), corre el chunker estructural, embebe **todos los chunks en un lote** y los inserta con `add_all`, y commitea al final. Si la API de embeddings falla después de crear el documento, la transacción se deshace y **no queda un documento huérfano sin chunks** (hay un test que lo verifica contra Postgres). El `ChunkStore` (`store/repository.py`) nunca abre ni commitea sesiones: la transacción es de quien llama. El embedder de OpenAI es síncrono y se corre en un hilo (`asyncio.to_thread`) para no frenar el event loop.
+
+La guarda de duplicados es «chequear y después insertar»: dos ingestas idénticas simultáneas podrían colarse. Alcanza para esta escala; el arreglo robusto sería un índice `UNIQUE` sobre `source_path`.
+
+**Tests contra Postgres real** (`tests/test_rag_ingest_persist.py`): crean una base aparte (`estimator_test`), le aplican la migración y verifican la ingesta, el 409, el rollback y el borrado en cascada, con embeddings falsos. Sin Postgres (la CI) se saltean.
+
+Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY` responde 503 con el motivo y, si falla la API de embeddings o la base, 502 (el curso: 500 genérico); el documento se inserta antes de embeber, siguiendo el orden del enunciado.
 
 ## Estructura
 
