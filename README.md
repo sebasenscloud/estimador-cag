@@ -903,6 +903,38 @@ El script ingiere `data/budgets_sample.json` (17 presupuestos → 60 chunks; ide
 
 **(d) ¿Por qué todavía no hay índice vectorial?** A propósito. Con 60 chunks el sequential scan (comparar la consulta contra todos) es exacto y rápido: los ~400 ms de cada búsqueda son casi todos el viaje a OpenAI. Medir así primero da la línea de base; el índice HNSW es aproximado (cambia exactitud por velocidad) y sus parámetros (`m`, `ef_construction`, `ef_search`) solo se pueden ajustar con números de antes y después, que es lo que se hace en el vivo.
 
+### Vivo · bloque 1: línea de base y tuning de Postgres
+
+Antes de crear un índice hay que medir **sin** él. Con los 60 chunks reales un sequential scan tarda ~3 ms y no hay nada que mejorar, así que se engorda el corpus con chunks sintéticos **con embeddings reales** (vectores al azar no tendrían la geometría del corpus: el recall y los vecinos cercanos no significarían nada).
+
+```bash
+uv run python -m scripts.measure_baseline_s08                     # latencia SQL de las 5 consultas
+uv run python -m scripts.insert_synthetic_chunks_s08 30000 --seed 8
+uv run python -m scripts.report_index_sizes_s08                   # índices: tipo, tamaño, uso
+```
+
+`measure_baseline_s08` embebe las cinco consultas de `query_examples` **una vez** y mide solo el SQL (el mismo `ChunkStore.search` de `/search`): el viaje a OpenAI no lo cambia ningún índice. Los sintéticos cuelgan de un documento `document_type = 'synthetic_test'` y se borran en cascada con `DELETE FROM documents WHERE document_type = 'synthetic_test';`.
+
+| Corpus | Latencia SQL media (sin índice) |
+|---|--:|
+| 60 chunks reales | ~3 ms |
+| 30.060 chunks (tabla de 248 MB) | **~141 ms** |
+
+La carga de 30.000 chunks tardó 236 s y costó USD 0,024 (1,18 M tokens).
+
+**Tuning de Postgres** (`docker-compose.yml`), pensado para construir y consultar índices HNSW:
+
+| Parámetro | Valor | Para qué |
+|---|---|---|
+| `maintenance_work_mem` | 512MB | Memoria de `CREATE INDEX`, `VACUUM` y `REINDEX` (default 64 MB). Si el grafo HNSW no entra, el build sigue en disco y es mucho más lento |
+| `max_parallel_maintenance_workers` | 2 | Procesos que ayudan a construir el índice en paralelo |
+| `shm_size` (Docker) | 1gb | Memoria compartida para esos workers; el default de Docker (64 MB) hace fallar los builds en paralelo |
+| `shared_buffers` | 512MB | Caché propia de Postgres: que el grafo del índice viva en RAM. En producción, ~25% de la RAM |
+| `effective_cache_size` | 1536MB | Pista para el planificador sobre cuánto cabe en memoria; con más, se anima a usar índices. ~75% de la RAM |
+| `work_mem` | 64MB | Memoria por operación dentro de una consulta (el `Sort` del sequential scan). Se usa por operación y por conexión: moderado |
+
+Valores conservadores de desarrollo; en producción escalan con la RAM del servidor. Recrear el contenedor no borra datos (viven en el volumen).
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

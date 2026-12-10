@@ -14,6 +14,19 @@ services:
       POSTGRES_DB: estimator
       POSTGRES_USER: estimator
       POSTGRES_PASSWORD: estimator
+    # Vivo Sesión 8: tuning para construir índices HNSW. El build en paralelo
+    # usa memoria compartida (shm_size). Valores conservadores de desarrollo;
+    # en producción escalan con la RAM del host (regla práctica:
+    # shared_buffers ~25% de la RAM, effective_cache_size ~75%,
+    # maintenance_work_mem lo que necesite un build sin ahogar al resto).
+    shm_size: 1gb
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c effective_cache_size=1536MB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_maintenance_workers=2
     ports:
       - "5432:5432"
     volumes:
