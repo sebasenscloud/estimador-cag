@@ -8,7 +8,7 @@ una falla en cualquier punto deshace todo.
 Portado de app/generation/rag/store/repository.py del curso.
 """
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.generation.rag.schemas import EmbeddedChunk
@@ -56,3 +56,33 @@ class ChunkStore:
             )
             for chunk in chunks
         )
+
+    async def search(
+        self, session: AsyncSession, *, query_vector: list[float], k: int
+    ) -> list[Row]:
+        """Los k chunks más cercanos por distancia coseno (operador `<=>`).
+
+        Sin índice vectorial: Postgres hace un sequential scan y compara la
+        consulta contra TODOS los chunks. Es la línea de base del vivo.
+
+        Coseno y no L2 ni producto interno: los embeddings de OpenAI vienen
+        normalizados, así que el ranking sería equivalente, pero coseno es la
+        convención en RAG y, sobre todo, coincide con la operator class
+        `vector_cosine_ops` del índice HNSW del vivo. Si el operador de la
+        consulta no coincide con el del índice, Postgres ignora el índice sin
+        avisar y vuelve al sequential scan.
+        """
+        distance = ChunkRow.embedding.cosine_distance(query_vector)
+        statement = (
+            select(
+                ChunkRow.id,
+                ChunkRow.document_id,
+                ChunkRow.chunk_type,
+                ChunkRow.content,
+                ChunkRow.metadata_,
+                distance.label("distance"),
+            )
+            .order_by(distance)
+            .limit(k)
+        )
+        return list((await session.execute(statement)).all())

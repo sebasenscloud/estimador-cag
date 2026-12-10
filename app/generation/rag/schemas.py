@@ -86,3 +86,33 @@ class IngestResponse(BaseModel):
     chunks_created: int = Field(ge=0)
     embedding_dimension: int = Field(ge=0)
     ingestion_time_ms: int = Field(ge=0)
+
+
+class SearchRequest(BaseModel):
+    """Body de POST /api/v1/search."""
+
+    query: str = Field(
+        min_length=1, max_length=2000, description="Consulta en texto libre."
+    )
+    k: int = Field(
+        default=5, ge=1, le=50, description="Cuántos chunks cercanos devolver."
+    )
+
+
+class SearchHit(BaseModel):
+    """Un chunk del ranking. `chunk_id` es la clave de la base; el id trazable
+    del corpus ('BUD-X::COMP-Y') viaja en `metadata.chunk_id`."""
+
+    chunk_id: int
+    document_id: int
+    chunk_type: str
+    content: str
+    distance: float = Field(description="Distancia coseno: más chica = más parecido.")
+    metadata: dict
+
+
+class SearchResponse(BaseModel):
+    query: str
+    k: int
+    search_time_ms: int = Field(ge=0)
+    results: list[SearchHit]

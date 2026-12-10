@@ -860,6 +860,23 @@ La guarda de duplicados es «chequear y después insertar»: dos ingestas idént
 
 Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY` responde 503 con el motivo y, si falla la API de embeddings o la base, 502 (el curso: 500 genérico); el documento se inserta antes de embeber, siguiendo el orden del enunciado.
 
+### Paso 5 · Búsqueda semántica: `POST /api/v1/search`
+
+```bash
+curl -X POST localhost:8000/api/v1/search -H 'Content-Type: application/json' \
+     -d '{"query": "REST API with OAuth authentication for fintech sector", "k": 3}'
+# → {"query": ..., "k": 3, "search_time_ms": 1173, "results": [
+#      {"chunk_id": 1, "document_id": 1, "chunk_type": "budget_component",
+#       "content": "...Component: OAuth 2.0 authentication backend...", "distance": 0.3898,
+#       "metadata": {"chunk_id": "BUD-2024-001::AUTH-001", "client_sector": "finance", ...}}, ...]}
+```
+
+`SemanticRetriever` (`app/generation/rag/retriever.py`) embebe la consulta con **el mismo modelo** que la ingesta (`text-embedding-3-small`; embeddings de modelos distintos no son comparables) y el `ChunkStore` ordena en SQL por `ChunkRow.embedding.cosine_distance(query_vector)`, el operador `<=>` de pgvector: distancia coseno, más chica es más parecido. `k` va de 1 a 50 (fuera de rango, 422) y un corpus vacío devuelve 200 sin resultados. `search_time_ms` incluye el embedding de la consulta: en la prueba real, casi todo el segundo es el viaje a OpenAI.
+
+**Sin índice, sequential scan.** El plan de Postgres lo confirma: `Seq Scan on chunks` y un `Sort` por `embedding <=> $0`, es decir, compara la consulta contra todos los chunks. Con decenas de documentos es aceptable; medirlo así es el punto de partida del vivo.
+
+Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY`, 503 y, si falla la API o la base, 502; la consulta usa `vector` (el `halfvec` de `session_08_live` es un cambio del vivo, bloque 4).
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

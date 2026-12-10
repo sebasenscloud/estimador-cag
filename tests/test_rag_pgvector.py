@@ -1,4 +1,4 @@
-"""Ingesta persistente (Sesión 8, paso 4) contra un Postgres real.
+"""Ingesta persistente y búsqueda (Sesión 8, pasos 4 y 5) contra un Postgres real.
 
 Usa una base aparte (estimator_test) en el Postgres de docker compose y le
 aplica la migración. Si no hay Postgres (la CI), estos tests se saltean.
@@ -21,9 +21,11 @@ from sqlalchemy.pool import NullPool
 
 from alembic import command
 from app.api import embeddings as embeddings_api
+from app.api import search as search_api
 from app.config import settings
 from app.generation.rag.embedding.embedder import OpenAIEmbedder
 from app.generation.rag.ingest_service import RagIngestService
+from app.generation.rag.retriever import SemanticRetriever
 from app.generation.rag.store.models import ChunkRow, DocumentRow
 from app.main import app
 
@@ -211,3 +213,80 @@ def test_ingest_validates_the_budget_shape():
     )
 
     assert bad.status_code == 422
+
+
+# --- búsqueda (paso 5) ----------------------------------------------------------
+
+
+class TopicEmbeddings:
+    """Vector según el tema del texto: 'auth' → eje 0, 'payment' → eje 1, resto → eje 2."""
+
+    def create(self, **kwargs):
+        def vector(text):
+            text = text.lower()
+            axis = 0 if "auth" in text else 1 if "payment" in text else 2
+            return [1.0 if i == axis else 0.001 for i in range(1536)]
+
+        return SimpleNamespace(
+            data=[SimpleNamespace(embedding=vector(t)) for t in kwargs["input"]]
+        )
+
+
+def ingest_corpus(factory, n=4):
+    use_service(factory, TopicEmbeddings())
+    for i in range(n):
+        client.post(
+            "/api/v1/embeddings/ingest", json=body(i, f"data/budgets/bud-{i}.json")
+        )
+
+
+def use_retriever(factory):
+    embedder = OpenAIEmbedder(client=SimpleNamespace(embeddings=TopicEmbeddings()))
+    app.dependency_overrides[search_api.get_retriever] = lambda: SemanticRetriever(
+        embedder=embedder, session_factory=factory
+    )
+
+
+def test_search_ranks_by_cosine_distance(sessionmaker):
+    ingest_corpus(sessionmaker)
+    use_retriever(sessionmaker)
+
+    response = client.post(
+        "/api/v1/search", json={"query": "OAuth authentication", "k": 3}
+    )
+
+    data = response.json()
+    distances = [hit["distance"] for hit in data["results"]]
+    assert response.status_code == 200
+    assert (data["query"], data["k"], len(data["results"])) == (
+        "OAuth authentication",
+        3,
+        3,
+    )
+    assert distances == sorted(distances)  # de más cercano a más lejano
+    assert "auth" in data["results"][0]["content"].lower()
+    assert data["results"][0]["distance"] < 0.01
+    assert data["results"][0]["chunk_type"] == "budget_component"
+    assert "::" in data["results"][0]["metadata"]["chunk_id"]
+
+
+def test_search_on_an_empty_corpus_is_200_without_results(sessionmaker):
+    use_retriever(sessionmaker)
+
+    response = client.post("/api/v1/search", json={"query": "anything", "k": 5})
+
+    assert response.status_code == 200
+    assert response.json()["results"] == []
+
+
+@pytest.mark.parametrize("k", [0, 51])
+def test_search_validates_k(k):
+    use_retriever(None)
+
+    assert client.post("/api/v1/search", json={"query": "x", "k": k}).status_code == 422
+
+
+def test_search_without_openai_key_is_503(monkeypatch):
+    monkeypatch.setattr(settings, "openai_api_key", None)
+
+    assert client.post("/api/v1/search", json={"query": "x"}).status_code == 503
