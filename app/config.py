@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     # El curso usa gpt-4o-mini y claude-sonnet-4-5; por defecto usamos Haiku.
     propositional_chunker_model: str | None = None
     contextual_chunker_model: str | None = None
+    # Sesión 8 · Postgres + pgvector (docker compose up -d postgres). Driver
+    # asyncpg: el async oficial recomendado por SQLAlchemy 2.0.
+    database_url: str = "postgresql+asyncpg://estimator:estimator@localhost:5432/estimator"
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 

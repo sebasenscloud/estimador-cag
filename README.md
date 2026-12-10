@@ -804,6 +804,21 @@ Diferencias con el curso:
 - Oraciones con una regex (`split_sentences`) en lugar de NLTK punkt, que descarga datos en tiempo de ejecución.
 - El comparador funciona sin embedder para las estadísticas de las estrategias locales; solo las consultas y semantic necesitan `OPENAI_API_KEY`.
 
+## Sesión 8: pgvector y búsqueda semántica
+
+Persistir el pipeline de la Sesión 7 en PostgreSQL + pgvector y exponer una búsqueda semántica por SQL. Referencias: el ejercicio previo del curso («Migración a pgvector + endpoint de búsqueda») y la rama `session_08_live`.
+
+### Paso 1 · Postgres con pgvector
+
+`docker-compose.yml` levanta solo la base (imagen `pgvector/pgvector:pg16`: Postgres 16 con la extensión `vector` ya compilada, con volumen persistente y healthcheck). El servicio IA sigue corriendo con `uv` y se conecta por `DATABASE_URL` (por defecto `postgresql+asyncpg://estimator:estimator@localhost:5432/estimator`).
+
+```bash
+docker compose up -d postgres
+docker compose exec postgres psql -U estimator -d estimator -c "SELECT version();"
+```
+
+Dependencias nuevas: SQLAlchemy 2, `asyncpg` (el driver async que recomienda SQLAlchemy para Postgres), `pgvector` (registra el tipo `vector` en SQLAlchemy y expone `cosine_distance`, `l2_distance` y `max_inner_product`) y Alembic (migraciones).
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -888,6 +903,7 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `BOSS_MAX_ITERATIONS` | Rondas máximas del ACB (cada una = actor + crítico) | `3` |
 | `MODERATION_ENABLED` | Capa de moderación del guardrail de entrada (necesita `OPENAI_API_KEY`) | `true` |
 | `MODERATION_MODEL` | Modelo de moderación de OpenAI | `omni-moderation-latest` |
+| `DATABASE_URL` | Postgres + pgvector de la Sesión 8 | `postgresql+asyncpg://estimator:estimator@localhost:5432/estimator` |
 | `CATALOG_PATH` | Catálogo de fuentes de la ingesta | `data/catalog/catalog.yaml` |
 | `INGESTION_DATA_ROOT` | Raíz de los datos que resuelve el loader | `data/seed` |
 | `PRESIDIO_SPACY_MODEL` | Modelo de spaCy que usa Presidio (en español) | `es_core_news_md` |

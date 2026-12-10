@@ -1,0 +1,28 @@
+# Sesión 8 · Postgres con pgvector para la persistencia del RAG.
+#
+# Solo levanta la base: el servicio IA sigue corriendo con `uv run uvicorn`
+# en tu máquina y se conecta por localhost:5432 (DATABASE_URL en el .env).
+#
+#   docker compose up -d postgres
+#   docker compose exec postgres psql -U estimator -d estimator -c "SELECT version();"
+services:
+  postgres:
+    # Postgres 16 con la extensión `vector` ya compilada: se activa con un
+    # solo CREATE EXTENSION (lo hace la primera migración de Alembic).
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: estimator
+      POSTGRES_USER: estimator
+      POSTGRES_PASSWORD: estimator
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U estimator -d estimator"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
