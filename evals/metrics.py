@@ -13,8 +13,8 @@ verifica eso.
 
 from dataclasses import dataclass
 
-from app.schemas import EstimationResult
-from app.schemas.estimation import LOW_CONFIDENCE_PCT, OUT_OF_SCOPE_PREFIX
+from app.domain.schemas import EstimationResult
+from app.domain.schemas.estimation import LOW_CONFIDENCE_PCT, OUT_OF_SCOPE_PREFIX
 from evals.dataset import GoldenCase
 
 

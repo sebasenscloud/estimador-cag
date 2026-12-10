@@ -1,4 +1,4 @@
-from app.schemas import EstimationResult, Phase
+from app.domain.schemas import EstimationResult, Phase
 from evals.dataset import GoldenCase
 from evals.metrics import (
     ContentRecallMetric,

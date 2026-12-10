@@ -1,7 +1,7 @@
 import json
 
-from app.services import session_estimation
-from app.sessions import session_store
+from app.domain import session_estimation_service as session_estimation
+from app.generation.conversation.models import session_store
 from evals import run as runner
 from tests.conftest import llm_call
 

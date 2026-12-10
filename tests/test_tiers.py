@@ -1,14 +1,19 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from app import tiers
 from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.domain.schemas import DetailLevel, EstimationRequest, OutputFormat, ProjectType
+from app.foundation.prompts.loader import render_estimation_prompt
+from app.generation.conversation import tier_resolver as tiers
+from app.generation.conversation.models import ProjectMetadata, session_store
+from app.generation.conversation.tier_resolver import (
+    TIERS,
+    Tier,
+    resolve_tier,
+    technical_terms,
+)
 from app.main import app
-from app.prompts.loader import render_estimation_prompt
-from app.schemas import DetailLevel, EstimationRequest, OutputFormat, ProjectType
-from app.services import session_estimation
-from app.sessions import ProjectMetadata, session_store
-from app.tiers import TIERS, Tier, resolve_tier, technical_terms
 from tests.conftest import llm_call
 
 client = TestClient(app)

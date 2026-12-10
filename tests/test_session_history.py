@@ -1,10 +1,10 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from app.domain import session_estimation_service as session_estimation
+from app.foundation.llm.wrapper import InvalidLLMOutputError
+from app.generation.conversation.models import ProjectMetadata, session_store
 from app.main import app
-from app.services import session_estimation
-from app.services.llm_wrapper import InvalidLLMOutputError
-from app.sessions import ProjectMetadata, session_store
 from tests.conftest import llm_call
 from tests.test_attachments import make_docx
 

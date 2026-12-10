@@ -3,11 +3,11 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.attachments import Attachment, PdfProfile, decide_pdf, multimodal
 from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.foundation.attachments import Attachment, PdfProfile, decide_pdf, multimodal
+from app.foundation.llm.wrapper import InvalidLLMOutputError
 from app.main import app
-from app.services import session_estimation
-from app.services.llm_wrapper import InvalidLLMOutputError
 from tests.conftest import llm_call
 from tests.test_attachments import REQUIREMENTS, make_image_only_pdf, make_pdf
 

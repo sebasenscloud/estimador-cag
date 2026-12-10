@@ -6,8 +6,8 @@ import pytest
 from instructor.core.exceptions import InstructorRetryException
 
 from app.config import settings
-from app.schemas import EstimationResult
-from app.services import llm_wrapper
+from app.domain.schemas import EstimationResult
+from app.foundation.llm import wrapper as llm_wrapper
 
 SYSTEM_PROMPT = "Sos un estimador experto de proyectos de software."
 USER_MESSAGE = "<descripcion>App de turnos con login y calendario.</descripcion>"
@@ -197,14 +197,9 @@ def test_partial_streaming_through_real_instructor(monkeypatch, estimation_resul
     monkeypatch.setattr(llm_wrapper.litellm, "completion", fake_litellm_completion)
     monkeypatch.setattr(settings, "llm_model", "anthropic/claude-haiku-4-5")
     monkeypatch.setattr(settings, "anthropic_api_key", "fake-key")
-    llm_wrapper.get_client.cache_clear()
-
-    try:
-        partials = list(
-            llm_wrapper.stream_structured(SYSTEM_PROMPT, USER_MESSAGE, EstimationResult)
-        )
-    finally:
-        llm_wrapper.get_client.cache_clear()
+    partials = list(
+        llm_wrapper.stream_structured(SYSTEM_PROMPT, USER_MESSAGE, EstimationResult)
+    )
 
     assert len(partials) > 1
     final = EstimationResult.model_validate(partials[-1].model_dump(warnings=False))
@@ -242,3 +237,43 @@ def test_no_retries_by_default(fake_completions):
     call = llm_wrapper.generate_structured("system", "user", EstimationResult)
 
     assert call.metrics.validation_retries == 0
+
+
+def test_each_call_gets_its_own_client_so_hooks_do_not_pile_up():
+    """Regresión: con un cliente compartido, cada llamada le sumaba un hook."""
+    first, second = llm_wrapper.get_client(), llm_wrapper.get_client()
+
+    first.on("parse:error", lambda error: None)
+
+    assert first is not second
+    assert not any(second.hooks._handlers.values())
+
+
+def test_generate_text_returns_plain_text_with_metrics(monkeypatch):
+    seen = {}
+
+    def fake_completion(**kwargs):
+        seen.update(kwargs)
+        usage = SimpleNamespace(
+            prompt_tokens=800, completion_tokens=40, cache_read_input_tokens=0
+        )
+        message = SimpleNamespace(content="  Contexto breve.  ")
+        return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(llm_wrapper.litellm, "completion", fake_completion)
+    monkeypatch.setattr(settings, "llm_model", "anthropic/claude-haiku-4-5")
+    monkeypatch.setattr(settings, "anthropic_api_key", "fake-key")
+
+    call = llm_wrapper.generate_text(
+        [{"role": "user", "content": "hola"}],
+        purpose="contextual_chunking",
+        max_tokens=200,
+    )
+
+    assert call.result == "Contexto breve."
+    assert (call.metrics.purpose, call.metrics.tokens_in) == (
+        "contextual_chunking",
+        800,
+    )
+    assert call.metrics.cost_usd > 0
+    assert seen["max_tokens"] == 200

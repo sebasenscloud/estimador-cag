@@ -13,10 +13,11 @@ import httpx
 import pytest
 
 from app.config import settings
+from app.domain import session_estimation_service as session_estimation
+from app.domain.schemas import EstimationResult
+from app.generation.conversation import metadata_extractor
+from app.generation.conversation.models import ProjectMetadata, session_store
 from app.main import app
-from app.schemas import EstimationResult
-from app.services import metadata_extractor, session_estimation
-from app.sessions import ProjectMetadata, session_store
 from tests.conftest import llm_call
 from tests.test_attachments import make_pdf
 

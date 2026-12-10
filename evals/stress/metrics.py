@@ -14,7 +14,7 @@ dice que el dato no está, no está.
 import json
 from typing import Any, Literal
 
-from app.schemas import TurnObservation
+from app.domain.schemas import TurnObservation
 from evals.metrics import MetricResult
 
 FactField = Literal["project_name", "technologies", "scope", "summary", "any"]

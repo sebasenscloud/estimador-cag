@@ -3,12 +3,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.attachments.base import ProcessedAttachment
 from app.config import settings
-from app.guardrails import input as guardrail
-from app.guardrails.input import InputGuardrailViolation, check_input
+from app.domain import session_estimation_service as session_estimation
+from app.foundation.attachments.base import ProcessedAttachment
+from app.foundation.guardrails import input as guardrail
+from app.foundation.guardrails.input import InputGuardrailViolation, check_input
 from app.main import app
-from app.services import session_estimation
 
 client = TestClient(app)
 

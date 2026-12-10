@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 
-from app.cache.exact import ExactMatchCache
+from app.generation.cag.exact import ExactMatchCache
 
 
 class FakeResult(BaseModel):

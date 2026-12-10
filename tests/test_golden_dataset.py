@@ -1,5 +1,5 @@
 from app.config import settings
-from app.schemas import ProjectType
+from app.domain.schemas import ProjectType
 from evals.dataset import load_dataset
 
 

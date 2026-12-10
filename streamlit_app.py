@@ -12,7 +12,7 @@ import streamlit as st
 from pydantic import ValidationError
 
 from app.config import settings
-from app.schemas import (
+from app.domain.schemas import (
     DETAIL_LEVEL_LABELS,
     OUTPUT_FORMAT_LABELS,
     PROJECT_TYPE_LABELS,
@@ -23,8 +23,8 @@ from app.schemas import (
     ProjectType,
     SessionEstimationResponse,
 )
-from app.schemas.critic import BossTrace
-from app.sessions import ProjectMetadata
+from app.domain.schemas.critic import BossTrace
+from app.generation.conversation.models import ProjectMetadata
 
 SESSIONS_URL = f"{settings.estimator_api_url}/api/v1/sessions"
 

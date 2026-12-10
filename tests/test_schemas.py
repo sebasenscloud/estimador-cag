@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.schemas import LOW_CONFIDENCE_PCT, OUT_OF_SCOPE_PREFIX, EstimationResult
+from app.domain.schemas import LOW_CONFIDENCE_PCT, OUT_OF_SCOPE_PREFIX, EstimationResult
 
 
 def result_data(estimation_result: EstimationResult, **changes) -> dict:

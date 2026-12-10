@@ -1,6 +1,6 @@
 from app.config import settings
-from app.guardrails.output import enforce_scope_response, out_of_scope_reason
-from app.schemas import OUT_OF_SCOPE_PREFIX
+from app.domain.schemas import OUT_OF_SCOPE_PREFIX
+from app.foundation.guardrails.output import enforce_scope_response, out_of_scope_reason
 
 
 def test_normal_result_passes_unchanged(estimation_result):
