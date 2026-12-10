@@ -7,6 +7,7 @@ helpers compartidos mantienen idénticos el conteo de tokens y el log
 Portado de app/generation/rag/chunking/base.py del curso.
 """
 
+import re
 from abc import ABC, abstractmethod
 
 import structlog
@@ -23,6 +24,16 @@ _ENCODING = tiktoken.get_encoding("cl100k_base")
 
 def count_tokens(text: str) -> int:
     return len(_ENCODING.encode(text))
+
+
+# Fin de oración: punto, signo de pregunta o exclamación seguido de espacio.
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Oraciones con una regex (el curso usa NLTK punkt, que descarga datos en
+    tiempo de ejecución). Alcanza para las descripciones del corpus."""
+    return [s.strip() for s in _SENTENCE_END.split(text) if s.strip()]
 
 
 def emit_chunking_done(

@@ -753,6 +753,57 @@ curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: applicati
 
 Diferencias con el curso: prefijo `/api/v1` como el resto de la API; sin `OPENAI_API_KEY` responde 503 con el motivo (el curso, 500 genérico), y si falla la API de embeddings, 502.
 
+### Paso 3 · Estrategias de chunking y comparación
+
+Siete estrategias más el estructural, todas detrás de la misma interfaz `Chunker` (`app/generation/rag/chunking/strategies/`), chunkeando **la misma representación textual** del corpus para que la comparación sea justa:
+
+| Estrategia | Unidad que indexa | Costo extra al chunkear |
+|---|---|---|
+| `structural` | Un componente, con encabezado de contexto (la de producción) | No |
+| `fixed_size` | Ventana fija de 512 tokens con 80 de solapamiento: la línea de base degenerada, corta a mitad de palabra | No |
+| `recursive` | Trozos de hasta 512 tokens cortando por párrafo → línea → oración → palabra (langchain-text-splitters): el default razonable | No |
+| `sentence_window` | Una oración; guarda ±2 oraciones en `metadata.window_text`. Lo indexado y lo devuelto son distintos a propósito | No |
+| `hierarchical` | Dos niveles: padre (el presupuesto entero) e hijos (componentes) con `parent_chunk_id` | No |
+| `semantic` | Grupos de oraciones; corta donde la distancia entre oraciones consecutivas supera el percentil 95 | Una pasada de embeddings |
+| `propositional` | Hechos atómicos que un LLM extrae de cada componente | Una llamada al LLM por componente |
+| `contextual_retrieval` | Cada componente con un párrafo, generado por un LLM, que lo sitúa en su presupuesto (técnica de Anthropic) | Una llamada al LLM por componente |
+
+**El comparador** (`app/generation/rag/analysis/comparison.py`) da dos señales informales: **estadísticas del corpus** (chunks, distribución de tokens, huérfanos de menos de 20 tokens, obesos de más de 800, llamadas y costo de ingesta) y **top-k por coseno** sobre las consultas fijas de `data/test_queries.json`, para juzgar a ojo. Las métricas formales (recall@k, NDCG) son de la Sesión 11. Cada estrategia se chunkea una sola vez por corrida, así pedir estadísticas y consultas no duplica las llamadas caras.
+
+```bash
+# Gratis, sin clave: estadísticas de las 5 estrategias locales.
+uv run python -m scripts.compare_chunkers --strategies local --show-stats
+
+# Con OPENAI_API_KEY: todas + consultas + reporte (propositional y contextual hacen 60 llamadas cada una).
+uv run python -m scripts.compare_chunkers --strategies all --queries all --show-stats --show-top-k 3 \
+    --output app/generation/rag/COMPARISON_REPORT.md
+
+# Matryoshka: 1536 frente a 768 dimensiones.
+uv run python -m scripts.compare_chunkers --models small-1536,small-768
+```
+
+`POST /api/v1/embeddings/compare` hace lo mismo por HTTP (`strategies`, `queries`, `top_k`).
+
+**Lo que ya dicen las estadísticas locales** (17 presupuestos, sin gastar nada):
+
+| strategy | chunks | p50 | p95 | max | huérfanos | obesos |
+|---|--:|--:|--:|--:|--:|--:|
+| structural | 60 | 78 | 96,5 | 1391 | 0 | 1 |
+| fixed_size | 63 | 79 | 108,7 | 512 | 0 | 0 |
+| recursive | 23 | 187 | 488,5 | 494 | 1 | 0 |
+| sentence_window | 78 | 21 | 82 | 101 | 34 | 0 |
+| hierarchical | 77 | 81 | 236,8 | 1472 | 0 | 2 |
+
+El estructural muestra el componente anormalmente largo (1.391 tokens) en lugar de esconderlo; fixed-size lo parte y por eso tiene 63 chunks y no 60; recursive junta varios componentes en trozos grandes (23 chunks); sentence-window produce 34 huérfanos de menos de 20 tokens, precisos pero sin contexto propio (por eso guarda la ventana).
+
+Diferencias con el curso:
+
+- **semantic** sin LangChain: el mismo algoritmo (percentil de distancias entre oraciones) con nuestro embedder y nuestra similitud coseno, en lugar de `langchain-experimental` + `langchain-openai`.
+- **propositional** y **contextual_retrieval** van por nuestro wrapper (LiteLLM) con la clave de `LLM_MODEL`: Haiku 4.5 por defecto (el curso usa gpt-4o-mini y claude-sonnet-4-5), configurable con `PROPOSITIONAL_CHUNKER_MODEL` y `CONTEXTUAL_CHUNKER_MODEL`. Para el texto libre de contextual se agregó `generate_text` al wrapper, con las mismas métricas.
+- El caché de prompts de contextual retrieval (`cache_control` sobre el documento padre) tiene un mínimo de tokens por bloque; nuestros presupuestos serializados son más cortos, así que con este corpus no se activa. Con documentos reales, sí.
+- Oraciones con una regex (`split_sentences`) en lugar de NLTK punkt, que descarga datos en tiempo de ejecución.
+- El comparador funciona sin embedder para las estadísticas de las estrategias locales; solo las consultas y semantic necesitan `OPENAI_API_KEY`.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -842,6 +893,7 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `PRESIDIO_SPACY_MODEL` | Modelo de spaCy que usa Presidio (en español) | `es_core_news_md` |
 | `PSEUDONYM_FAKER_LOCALE` | Locale de los seudónimos | `es_ES` |
 | `PSEUDONYM_HASH_SALT` | Salt del HMAC de los mapeos; rotarlo invalida todos | `change-me-in-prod` |
+| `PROPOSITIONAL_CHUNKER_MODEL` / `CONTEXTUAL_CHUNKER_MODEL` | Modelos de las estrategias de chunking con LLM (vacío = `LLM_MODEL`) | vacío |
 | `TIER_TECHNICAL_TERMS` | Términos técnicos distintos para resolver `developer` | `2` |
 | `TIER_SMALL_TEAM_SIZE` | Equipo máximo para resolver `pm` | `2` |
 | `ESTIMATOR_API_URL` | Dirección del servicio IA que usa el cliente | `http://127.0.0.1:8000` |

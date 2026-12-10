@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     presidio_spacy_model: str = "es_core_news_md"
     pseudonym_faker_locale: str = "es_ES"
     pseudonym_hash_salt: str = "change-me-in-prod"
+    # Sesión 7 · estrategias de chunking que llaman al LLM (vacío = LLM_MODEL).
+    # El curso usa gpt-4o-mini y claude-sonnet-4-5; por defecto usamos Haiku.
+    propositional_chunker_model: str | None = None
+    contextual_chunker_model: str | None = None
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 

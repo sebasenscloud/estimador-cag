@@ -1,7 +1,6 @@
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Generic, TypeVar
 
 import instructor
@@ -71,9 +70,15 @@ def _completion(*args, **kwargs):
     return response
 
 
-@lru_cache
 def get_client() -> instructor.Instructor:
-    """Instructor sobre LiteLLM: una sola interfaz tipada para todos los proveedores."""
+    """Instructor sobre LiteLLM: una sola interfaz tipada para todos los proveedores.
+
+    Un cliente NUEVO por llamada, no un singleton: los hooks (parse:error, que
+    cuenta los reintentos) quedan aislados por llamada. Con un cliente
+    compartido se acumulaban en cada llamada y, con sesiones en paralelo, el
+    reintento de una estimación se contaba en otra. Crearlo es barato: solo
+    envuelve la función de LiteLLM.
+    """
     return instructor.from_litellm(_completion)
 
 
@@ -196,6 +201,55 @@ def generate_structured_from_messages(
         **metrics.model_dump(),
     )
     return LLMCall(result=result, metrics=metrics)
+
+
+def generate_text(
+    messages: list[dict],
+    purpose: str,
+    model: str | None = None,
+    max_tokens: int = 1024,
+) -> LLMCall[str]:
+    """Respuesta en texto libre (sin schema), con las mismas métricas.
+
+    La usa Contextual Retrieval (Sesión 7): un párrafo corto que sitúa cada
+    chunk en su documento. El contenido de los mensajes puede llevar bloques
+    con `cache_control` (caché de prompts de Anthropic): LiteLLM los pasa tal
+    cual. `cost_usd` usa los precios normales de MODEL_COSTS, sin el descuento
+    del caché: es una cota superior.
+    """
+    start = time.perf_counter()
+    model = model or settings.llm_model
+    try:
+        response = litellm.completion(
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            api_key=api_key_for(model),
+        )
+    except openai.APIError as error:
+        _log_failed(model, error)
+        raise LLMProviderError(str(error)) from error
+
+    usage = getattr(response, "usage", None)
+    tokens_in = getattr(usage, "prompt_tokens", None)
+    tokens_out = getattr(usage, "completion_tokens", None)
+    metrics = LLMCallMetrics(
+        purpose=purpose,
+        model=model,
+        provider=provider_name(model),
+        latency_ms=round((time.perf_counter() - start) * 1000),
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_usd=estimate_cost(model, tokens_in, tokens_out),
+    )
+    logger.info(
+        "llm_request_completed",
+        cache_read_tokens=getattr(usage, "cache_read_input_tokens", None),
+        cache_write_tokens=getattr(usage, "cache_creation_input_tokens", None),
+        **metrics.model_dump(),
+    )
+    text = response.choices[0].message.content or ""
+    return LLMCall(result=text.strip(), metrics=metrics)
 
 
 def stream_structured(
