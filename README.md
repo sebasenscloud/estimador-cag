@@ -932,8 +932,28 @@ La carga de 30.000 chunks tardó 236 s y costó USD 0,024 (1,18 M tokens).
 | `shared_buffers` | 512MB | Caché propia de Postgres: que el grafo del índice viva en RAM. En producción, ~25% de la RAM |
 | `effective_cache_size` | 1536MB | Pista para el planificador sobre cuánto cabe en memoria; con más, se anima a usar índices. ~75% de la RAM |
 | `work_mem` | 64MB | Memoria por operación dentro de una consulta (el `Sort` del sequential scan). Se usa por operación y por conexión: moderado |
+| `random_page_cost` | 1.1 | Costo relativo de una lectura al azar (la de un índice). El default (4) es para discos mecánicos; en SSD, ~1,1. Ver bloque 2 |
 
 Valores conservadores de desarrollo; en producción escalan con la RAM del servidor. Recrear el contenedor no borra datos (viven en el volumen).
+
+### Vivo · bloque 2: índice HNSW y el antipatrón del operador
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/01_create_hnsw.sql
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/02_test_antipatron.sql
+uv run python -m scripts.measure_baseline_s08 && uv run python -m scripts.report_index_sizes_s08
+```
+
+`01_create_hnsw.sql` crea `chunks_embedding_idx` con `USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 128)`: `m` son las conexiones por nodo del grafo (más recall, más memoria), `ef_construction` los candidatos al construir (mejor grafo, build más lento; el default de pgvector es 64) y `vector_cosine_ops` la operator class de coseno, que tiene que coincidir con el `<=>` de las consultas. Sobre 30.060 chunks se construyó en **29 s** y ocupa **235 MB**, casi lo mismo que la tabla (248 MB): HNSW no es gratis.
+
+| | Latencia SQL media | Plan |
+|---|--:|---|
+| Sin índice | ~141 ms | `Seq Scan` + `Sort` |
+| Con HNSW | **~3,6 ms** (~39× más rápido) | `Index Scan using chunks_embedding_idx` |
+
+**El antipatrón silencioso** (`02_test_antipatron.sql`): con `<=>` la consulta usa el índice (18 ms); con `<->` (distancia L2, que no coincide con `vector_cosine_ops`) Postgres hace **sequential scan sin ningún error ni aviso** (2.943 ms). Solo lo delatan `EXPLAIN ANALYZE` o las estadísticas: un índice vectorial con `idx_scan = 0` después de servir búsquedas es casi siempre esto.
+
+**Hallazgo propio: el planificador no usaba el índice.** Recién creado, incluso la consulta con `<=>` hacía sequential scan (`idx_scan = 0`). Con `enable_seqscan = off` el índice funcionaba (46 ms), así que el problema era la estimación de costos: cada vector de 1536 dimensiones ocupa ~6 KB y Postgres lo guarda en **TOAST**, fuera de la tabla principal (11 MB de tabla contra 238 MB de TOAST). El planificador estimaba el sequential scan sobre esos 11 MB, sin el costo de leer los vectores, y le parecía más barato que el índice. La corrección es **`random_page_cost = 1.1`** en el `docker-compose`: el default (4) modela discos mecánicos; en SSD lo estándar es ~1,1, y con ese valor el planificador elige el HNSW. El índice vive solo en la base (se crea con el snippet, como en el vivo del curso).
 
 ## Estructura
 

@@ -19,6 +19,9 @@ services:
     # en producción escalan con la RAM del host (regla práctica:
     # shared_buffers ~25% de la RAM, effective_cache_size ~75%,
     # maintenance_work_mem lo que necesite un build sin ahogar al resto).
+    # random_page_cost=1.1: el default (4) es para discos mecánicos y, con los
+    # vectores guardados en TOAST (fuera de la tabla principal), hacía que el
+    # planificador eligiera sequential scan en lugar del índice HNSW.
     shm_size: 1gb
     command: >
       postgres
@@ -27,6 +30,7 @@ services:
       -c work_mem=64MB
       -c maintenance_work_mem=512MB
       -c max_parallel_maintenance_workers=2
+      -c random_page_cost=1.1
     ports:
       - "5432:5432"
     volumes:
