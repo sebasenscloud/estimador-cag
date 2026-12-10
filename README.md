@@ -877,6 +877,32 @@ curl -X POST localhost:8000/api/v1/search -H 'Content-Type: application/json' \
 
 Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY`, 503 y, si falla la API o la base, 502; la consulta usa `vector` (el `halfvec` de `session_08_live` es un cambio del vivo, bloque 4).
 
+### Paso 6 · `query_examples.py` y las decisiones de esquema
+
+```bash
+docker compose up -d postgres && uv run alembic upgrade head
+uv run uvicorn app.main:app --port 8000                       # en otra terminal
+uv run python -m scripts.query_examples | tee output_examples.txt
+```
+
+El script ingiere `data/budgets_sample.json` (17 presupuestos → 60 chunks; idempotente: los ya ingeridos dan 409 y se saltean) y llama a `POST /api/v1/search` con cinco consultas. Imprime el top-5 con `chunk_id`, distancia (4 decimales), `chunk_type`, el id trazable, el nombre del componente y los primeros 120 caracteres del contenido. La salida real está en [`output_examples.txt`](output_examples.txt):
+
+| Ángulo | Consulta | Top-1 (distancia) | Lectura |
+|---|---|---|---|
+| Match directo | REST API … JWT … financial sector | OAuth 2.0 authentication backend (0,4109) | Encuentra el componente esperado |
+| Reformulación | secure backend … token-based access … banking | El mismo (0,4074) | Captura significado, no palabras: sin compartir «OAuth», «JWT» ni «fintech», queda incluso más cerca |
+| Dominio distinto | mobile application for restaurant reservations | Delivery slot booking (0,5691) | Lo más parecido que hay (reservas de turnos), pero lejos: su mejor resultado está más lejos que el quinto de las dos primeras consultas (0,5257 y 0,5363) |
+| Ambigua | integration with external system | SCADA dashboard integration (0,5980) | Sin ganador: los cinco primeros entre 0,598 y 0,615 |
+| Muy específica | monolith to microservices … Kubernetes | Anti-corruption layer to legacy channels (0,5617) | Encuentra el presupuesto de descomposición del monolito, con su segundo componente (strangler migration) en el puesto 2 |
+
+**(a) ¿Por qué dos tablas y no una?** Un presupuesto produce N chunks. Con una sola tabla, la metadata del documento (origen, tipo, fecha) se repetiría en cada fila: más datos, y si cambia hay que actualizarla N veces sin que la base lo garantice. Con `documents` → `chunks` y `ON DELETE CASCADE`, la procedencia vive una sola vez, la integridad referencial la asegura Postgres y borrar un presupuesto borra sus chunks.
+
+**(b) ¿Por qué metadata como JSONB y no como columnas?** Lo estable va en columnas tipadas (`document_type`, `chunk_type`, fechas). Lo variable o lo que el chunker enriquece (sector, tecnología, horas, complejidad, el id trazable) cambia con cada estrategia de chunking: en JSONB se agrega sin migrar el esquema, y el índice GIN permite consultar por cualquier clave (`metadata->>'client_sector'`). Si un campo se vuelve estable y se filtra siempre, se promueve a columna.
+
+**(c) ¿Por qué `cosine_distance` y no L2 ni producto interno?** Los embeddings de OpenAI vienen normalizados (norma 1), así que los tres dan el mismo ranking. Elegimos coseno por ser la convención en RAG y, sobre todo, para alinear la consulta con la operator class `vector_cosine_ops` del índice HNSW del vivo: si el operador de la consulta (`<=>`) no coincide con el del índice, Postgres **ignora el índice sin avisar** y vuelve al sequential scan.
+
+**(d) ¿Por qué todavía no hay índice vectorial?** A propósito. Con 60 chunks el sequential scan (comparar la consulta contra todos) es exacto y rápido: los ~400 ms de cada búsqueda son casi todos el viaje a OpenAI. Medir así primero da la línea de base; el índice HNSW es aproximado (cambia exactitud por velocidad) y sus parámetros (`m`, `ef_construction`, `ef_search`) solo se pueden ajustar con números de antes y después, que es lo que se hace en el vivo.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
