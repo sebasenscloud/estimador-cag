@@ -97,6 +97,13 @@ class Settings(BaseSettings):
     # chunks enteros, del menos relevante) y orden de las fuentes: relevance (el
     # más relevante primero) o u_pattern (alterna principio y final, contra
     # «lost in the middle» cuando K crece).
+    # Sesión 9 · generación: modelo del generador RAG (vacío = LLM_MODEL). Es la
+    # tarea más difícil del pipeline (sintetizar fuentes y decidir cuándo no
+    # estimar): si hay presupuesto, conviene uno más capaz que el reformulador.
+    generation_model: str | None = None
+    # Tope de tokens de salida del generador RAG. Independiente de MAX_TOKENS
+    # (el CAG): una estimación por módulos y tareas con citas es más larga.
+    rag_generation_max_tokens: int = 8000
     rag_max_context_tokens: int = 16384
     rag_context_order: Literal["relevance", "u_pattern"] = "relevance"
     estimator_api_url: str = "http://127.0.0.1:8000"

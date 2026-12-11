@@ -18,3 +18,11 @@ class ReformulationError(RagError):
 
 class RetrievalError(RagError):
     """No se pudo consultar el vector store (base caída, conexión, embedding)."""
+
+
+class GenerationError(RagError):
+    """La llamada al LLM de generación falló sin recuperación."""
+
+
+class MalformedEstimateError(RagError):
+    """La estimación sigue siendo incoherente después del reintento de reparación."""

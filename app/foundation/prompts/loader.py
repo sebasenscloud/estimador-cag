@@ -142,3 +142,23 @@ def render_query_rewrite_prompt(version: str = "v1") -> str:
     """System prompt del fallback: reescritura libre en una sola consulta."""
     environment = _get_environment(version, family="query_reformulation")
     return environment.get_template("rewrite.j2").render().strip()
+
+
+def render_rag_generation_prompt(
+    query, context: str, feedback: str | None = None, version: str = "v1"
+) -> tuple[str, str]:
+    """Prompt del generador RAG (Sesión 9): (system, user).
+
+    El system fija las reglas de fundamentación; el user trae el brief, el
+    contexto ensamblado y, al final, repite la regla de «insuficiente» (los
+    modelos atienden más al final). `feedback` es la corrección de un
+    reintento (citas inventadas o incoherencia).
+    """
+    environment = _get_environment(version, family="rag_generation")
+    system = environment.get_template("system.j2").render().strip()
+    user = (
+        environment.get_template("user.j2")
+        .render(query=query, context=context, feedback=feedback)
+        .strip()
+    )
+    return system, user

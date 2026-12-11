@@ -272,3 +272,72 @@ class RetrievalResult(BaseModel):
         "con low_confidence, dice por cuánto no llegó.",
     )
     search_time_ms: int = Field(ge=0)
+
+
+# --- Sesión 9: generación fundamentada -----------------------------------------
+
+Confidence = Literal["high", "medium", "low", "insufficient"]
+Relevance = Literal["primary", "supporting", "tangential"]
+Impact = Literal["high", "medium", "low"]
+
+
+class SourceCitation(BaseModel):
+    """Una fuente que respalda la estimación (un `<source id>` del contexto)."""
+
+    source_id: int = Field(description="El atributo id de un <source> del contexto.")
+    relevance: Relevance
+    used_for: str = Field(description="Qué aportó esta fuente a la estimación.")
+
+
+class Assumption(BaseModel):
+    """Una parte de la estimación SIN respaldo en las fuentes: se declara, no se cita."""
+
+    description: str
+    impact: Impact
+    rationale: str
+
+
+class TaskItem(BaseModel):
+    """Una tarea concreta dentro de un módulo, en días de ingeniería."""
+
+    name: str
+    description: str | None = None
+    engineer_days: int = Field(ge=0)
+    sources: list[int] = Field(
+        default_factory=list, description="Ids de los <source> que respaldan la tarea."
+    )
+
+
+class WorkModule(BaseModel):
+    """Un bloque funcional (Auth, Checkout, Frontend…) con sus tareas."""
+
+    name: str
+    description: str | None = None
+    tasks: list[TaskItem] = Field(default_factory=list)
+
+    @property
+    def engineer_days(self) -> int:
+        return sum(task.engineer_days for task in self.tasks)
+
+
+class Estimate(BaseModel):
+    """Estimación fundamentada en presupuestos históricos recuperados.
+
+    Distinta del `EstimationResult` del CAG (euros, semanas, fases): acá la
+    unidad es el día de ingeniería y cada número cita sus fuentes. Con
+    `confidence="insufficient"`, los totales van en null y `modules` vacío
+    (lo verifica `validation.check_coherence`).
+    """
+
+    total_engineer_days: int | None = Field(default=None, ge=0)
+    duration_weeks: int | None = Field(default=None, ge=0)
+    modules: list[WorkModule] = Field(default_factory=list)
+    sources: list[SourceCitation] = Field(default_factory=list)
+    assumptions: list[Assumption] = Field(default_factory=list)
+    confidence: Confidence
+    reasoning: str = Field(description="Cómo se derivó la estimación de las fuentes.")
+    insufficient_context_explanation: str | None = None
+
+    @property
+    def tasks_engineer_days(self) -> int:
+        return sum(module.engineer_days for module in self.modules)

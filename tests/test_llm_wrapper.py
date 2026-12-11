@@ -3,7 +3,10 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
-from instructor.core.exceptions import InstructorRetryException
+from instructor.core.exceptions import (
+    IncompleteOutputException,
+    InstructorRetryException,
+)
 
 from app.config import settings
 from app.domain.schemas import EstimationResult
@@ -114,6 +117,14 @@ def test_exhausted_retries_raise_invalid_output_error(fake_completions):
     )
 
     with pytest.raises(llm_wrapper.InvalidLLMOutputError, match="3 intentos"):
+        generate()
+
+
+def test_truncated_output_raises_invalid_output_error(fake_completions):
+    """Llegar a max_tokens no es un error del proveedor: es una salida inválida."""
+    fake_completions.error = IncompleteOutputException(last_completion=None)
+
+    with pytest.raises(llm_wrapper.InvalidLLMOutputError, match="MAX_TOKENS"):
         generate()
 
 

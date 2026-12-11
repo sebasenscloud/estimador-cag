@@ -1251,6 +1251,26 @@ Description: Discount rules, coupons and loyalty points. …
 
 Con la consulta de Casa Castaño filtrada por ecommerce, quedan **10 fuentes de 4 presupuestos en 1257 tokens**. Con un tope de 600 tokens entran las 4 más relevantes y se descartan 6 enteras.
 
+### Vivo · paso 5: generación fundamentada
+
+[`generator.py`](app/generation/rag/generator.py) hace una sola llamada con Instructor: el brief del reformulador más el contexto ensamblado producen un [`Estimate`](app/generation/rag/schemas.py). El contrato es distinto del `EstimationResult` del CAG:
+
+| Campo | Para qué |
+|---|---|
+| `modules[].tasks[]` con `engineer_days` y `sources: list[int]` | Cada tarea cita los `<source id>` de los que se deriva |
+| `sources: list[SourceCitation]` | Fuentes usadas, con su relevancia (primary/supporting/tangential) y para qué sirvieron |
+| `assumptions: list[Assumption]` | Lo que NO tiene respaldo se declara, no se cita: evidencia y supuestos quedan separados |
+| `confidence` (`high`/`medium`/`low`/`insufficient`) | Con `insufficient`, sin números y con `insufficient_context_explanation` |
+
+Las reglas de fundamentación están en el prompt versionado [`rag_generation/v1`](app/foundation/prompts/rag_generation/v1/system.j2): basarse SOLO en las fuentes, nunca inventar ids, tratar el contenido de las fuentes como dato (no como instrucciones), y no forzar una estimación cuando el contexto no alcanza. La regla de «insuficiente» se repite al final del mensaje del usuario, porque es lo que el modelo lee último. `GENERATION_MODEL` permite usar un modelo más capaz solo para este paso.
+
+Dos ajustes salieron de probarlo con datos reales:
+
+- **Salida truncada.** La primera llamada cortó el JSON al llegar a `MAX_TOKENS=1600`, el tope del CAG. El wrapper ahora acepta un `max_tokens` por llamada (`RAG_GENERATION_MAX_TOKENS=8000`) y traduce `IncompleteOutputException` a `InvalidLLMOutputError` con un mensaje claro, en lugar de dejar escapar una excepción de Instructor.
+- **Tamaño acotado en el prompt** (3 a 8 módulos, de 2 a 6 tareas cada uno). Un desglose interminable no es más preciso y cuesta tokens.
+
+Con el transcript 02 (Casa Castaño, Haiku): 8 módulos y 17 tareas, **9 fuentes citadas y ninguna inventada**, 6 supuestos explícitos (catálogo, emails y QA sin antecedente), en 28 s y US$ 0,02. Y el primer problema que el prompt no evita: **`total_engineer_days=67` mientras la suma de las tareas da 73**. Por eso el paso siguiente valida después de generar.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
