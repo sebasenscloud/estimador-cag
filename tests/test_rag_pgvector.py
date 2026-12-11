@@ -151,6 +151,20 @@ def test_ingest_persists_the_document_and_its_chunks(sessionmaker):
     assert fake.calls == 1  # un solo lote de embeddings
 
 
+def test_ingest_stamps_the_requested_chunk_type(sessionmaker):
+    """El corpus por tareas (Sesión 9) se distingue por chunk_type en la columna."""
+    use_service(sessionmaker, FakeEmbeddings())
+    task_body = {**body(), "chunk_type": "historical_task"}
+
+    assert client.post("/api/v1/embeddings/ingest", json=task_body).status_code == 200
+
+    async def chunk_types():
+        async with sessionmaker() as session:
+            return set((await session.execute(select(ChunkRow.chunk_type))).scalars())
+
+    assert asyncio.run(chunk_types()) == {"historical_task"}
+
+
 def test_duplicate_source_path_is_409_with_the_existing_id(sessionmaker):
     use_service(sessionmaker, FakeEmbeddings())
     first = client.post("/api/v1/embeddings/ingest", json=body()).json()

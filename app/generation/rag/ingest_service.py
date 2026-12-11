@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.generation.rag.chunking.structural import JSONStructuralChunker
 from app.generation.rag.embedding.embedder import OpenAIEmbedder
 from app.generation.rag.schemas import Budget, IngestResponse
-from app.generation.rag.store.repository import ChunkStore
+from app.generation.rag.store.repository import BUDGET_COMPONENT, ChunkStore
 
 logger = structlog.get_logger()
 
@@ -57,7 +57,12 @@ class RagIngestService:
         self._store = store or ChunkStore()
 
     async def ingest(
-        self, *, source_path: str, document_type: str, budget: Budget
+        self,
+        *,
+        source_path: str,
+        document_type: str,
+        budget: Budget,
+        chunk_type: str = BUDGET_COMPONENT,
     ) -> IngestResponse:
         started = time.perf_counter()
         async with self._session_factory() as session, session.begin():
@@ -78,7 +83,9 @@ class RagIngestService:
             )
             chunks = self._chunker.chunk([budget])
             embedded = await asyncio.to_thread(self._embedder.embed_many, chunks)
-            self._store.add_chunks(session, document_id=document.id, chunks=embedded)
+            self._store.add_chunks(
+                session, document_id=document.id, chunks=embedded, chunk_type=chunk_type
+            )
 
         response = IngestResponse(
             document_id=document.id,

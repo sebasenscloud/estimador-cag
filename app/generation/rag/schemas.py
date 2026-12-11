@@ -34,6 +34,12 @@ class BudgetComponent(BaseModel):
     )
     name: str
     description: str
+    module: str | None = Field(
+        default=None,
+        description="Bloque funcional al que pertenece (ej. 'Checkout & Cart'). "
+        "Lo usan las tareas del corpus de la Sesión 9; los presupuestos de la "
+        "Sesión 8 no lo traen.",
+    )
     tech_stack: list[str] = Field(default_factory=list)
     estimated_hours: int = Field(ge=0)
     complexity: Complexity
@@ -77,6 +83,14 @@ class IngestRequest(BaseModel):
     )
     document_type: str = Field(default="historical_budget", min_length=1, max_length=50)
     content: Budget = Field(description="El JSON completo del presupuesto.")
+    chunk_type: str = Field(
+        default="budget_component",
+        min_length=1,
+        max_length=50,
+        pattern=r"^[a-z0-9_]+$",
+        description="Tipo que se graba en cada chunk (columna filtrable). El "
+        "default mantiene la Sesión 8; el corpus por tareas usa 'historical_task'.",
+    )
 
 
 class IngestResponse(BaseModel):

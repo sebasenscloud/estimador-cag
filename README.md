@@ -1093,6 +1093,34 @@ Lo que mostró el trace sobre el corpus real (17 presupuestos, 60 chunks):
 
 Conclusión: la información está en el corpus; lo que falla es usar la transcripción como consulta. Por eso la primera pieza de la sesión es la reformulación de la consulta.
 
+### Vivo · paso 1: corpus por tareas
+
+La estimación de esta sesión desglosa el proyecto en **módulos → tareas** («Checkout & Cart → Cart & checkout flow · 27 h»). Para fundamentar cada tarea hace falta evidencia histórica del mismo tamaño, y el corpus de la Sesión 8 tiene componentes enteros de 60 a 300 h.
+
+[`scripts/build_task_corpus.py`](scripts/build_task_corpus.py) genera proyectos históricos sintéticos divididos en módulos y tareas, sin llamar al LLM y con semilla fija: correrlo de nuevo da el mismo corpus, y la ingesta responde 409 a lo que ya está.
+
+```bash
+uv run python -m scripts.build_task_corpus --generate-only   # escribe data/task_corpus.json
+uv run uvicorn app.main:app --port 8000                       # en otra terminal
+uv run python -m scripts.build_task_corpus --ingest-only     # lo carga en pgvector
+```
+
+| Pieza | Cambio | Por qué |
+|---|---|---|
+| `BudgetComponent.module` | Campo opcional en [`schemas.py`](app/generation/rag/schemas.py) | Cada tarea sabe a qué bloque funcional pertenece |
+| Chunker estructural | Agrega `Module: …` al texto embebido y `module` a la metadata, **solo si el componente lo trae** | Los 60 chunks de la Sesión 8 quedan idénticos: no hay que re-embeberlos |
+| `IngestRequest.chunk_type` | Opcional, default `budget_component`; solo minúsculas, números y `_` | Las tareas se graban como `historical_task` en la columna indexada `chunk_type`, para poder filtrarlas en el retriever |
+| `data/task_corpus.json` | 12 proyectos, **237 tareas** de 12 a 69 h, en 15 módulos y 4 sectores | Evidencia con la granularidad de la estimación |
+
+Se borra en cualquier momento: `DELETE FROM documents WHERE document_type = 'historical_task_breakdown';` (los chunks caen en cascada).
+
+**Qué cambió en el trace** (mismo `02_ambiguous.txt`, corpus de 297 chunks):
+
+| Consulta | Top-3 | Lectura |
+|---|---|---|
+| Transcripción cruda | 3 × «Discovery & requirements» (workshops y definición de alcance), 0.575–0.587 | El vector de una reunión se parece a… la tarea de *hacer reuniones*. Prueba más del Fallo 1: la transcripción describe la conversación, no el producto |
+| Brief manual en inglés | 5 × «Checkout & Cart», incluida «Promotions & coupons: … loyalty points», 0.420–0.434 | El pedido de fidelización, que en el corpus de la Sesión 8 no tenía ninguna evidencia, ahora la tiene |
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -1110,7 +1138,7 @@ estimador-cag/
 │   │   └── rag/             # Embeddings y similitud coseno
 │   ├── foundation/          # LLM (wrapper, métricas), prompts, guardrails, adjuntos
 │   └── ingestion/           # Catálogo, Document, parsers, limpieza, PII (Sesión 6)
-├── data/                    # Datos de ejemplo y catálogo de fuentes
+├── data/                    # Datos de ejemplo, catálogo de fuentes y corpus por tareas
 ├── evals/                   # Golden dataset, métricas, runner y stress test
 ├── examples/transcripts/    # Reuniones de ejemplo (Sesión 9)
 ├── scripts/                 # Pre-flight, demos, compare y trace

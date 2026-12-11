@@ -18,6 +18,8 @@ from app.generation.rag.store.models import EMBEDDING_DIMENSION, ChunkRow, Docum
 
 # El chunker estructural emite un chunk por componente del presupuesto.
 BUDGET_COMPONENT = "budget_component"
+# Corpus por tareas de la Sesión 9 (scripts/build_task_corpus.py).
+HISTORICAL_TASK = "historical_task"
 
 
 PRECISIONS = ("vector", "halfvec")
@@ -58,13 +60,22 @@ class ChunkStore:
         return document
 
     def add_chunks(
-        self, session: AsyncSession, *, document_id: int, chunks: list[EmbeddedChunk]
+        self,
+        session: AsyncSession,
+        *,
+        document_id: int,
+        chunks: list[EmbeddedChunk],
+        chunk_type: str = BUDGET_COMPONENT,
     ) -> None:
-        """Todas las filas de chunks de una vez (add_all), sin commitear."""
+        """Todas las filas de chunks de una vez (add_all), sin commitear.
+
+        `chunk_type` se graba en cada fila: es la columna indexada por la que
+        se filtra después (componentes de la Sesión 8 vs tareas de la 9).
+        """
         session.add_all(
             ChunkRow(
                 document_id=document_id,
-                chunk_type=BUDGET_COMPONENT,
+                chunk_type=chunk_type,
                 content=chunk.text,
                 embedding=chunk.embedding,
                 metadata_={**chunk.metadata, "chunk_id": chunk.chunk_id},
