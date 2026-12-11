@@ -8,14 +8,29 @@ una falla en cualquier punto deshace todo.
 Portado de app/generation/rag/store/repository.py del curso.
 """
 
-from sqlalchemy import Row, select
+from pgvector.sqlalchemy import HALFVEC
+from sqlalchemy import Row, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.generation.rag.schemas import EmbeddedChunk
-from app.generation.rag.store.models import ChunkRow, DocumentRow
+from app.generation.rag.store.models import EMBEDDING_DIMENSION, ChunkRow, DocumentRow
 
 # El chunker estructural emite un chunk por componente del presupuesto.
 BUDGET_COMPONENT = "budget_component"
+
+
+PRECISIONS = ("vector", "halfvec")
+
+
+def distance_expression(query_vector: list[float], precision: str):
+    """Distancia coseno sobre la columna (vector) o sobre su cast a halfvec."""
+    if precision == "halfvec":
+        column = cast(ChunkRow.embedding, HALFVEC(EMBEDDING_DIMENSION))
+        return column.cosine_distance(cast(query_vector, HALFVEC(EMBEDDING_DIMENSION)))
+    if precision != "vector":
+        raise ValueError(f"precisión desconocida {precision!r}; usá {PRECISIONS}")
+    return ChunkRow.embedding.cosine_distance(query_vector)
 
 
 class ChunkStore:
@@ -58,7 +73,12 @@ class ChunkStore:
         )
 
     async def search(
-        self, session: AsyncSession, *, query_vector: list[float], k: int
+        self,
+        session: AsyncSession,
+        *,
+        query_vector: list[float],
+        k: int,
+        precision: str | None = None,
     ) -> list[Row]:
         """Los k chunks más cercanos por distancia coseno (operador `<=>`).
 
@@ -71,8 +91,15 @@ class ChunkStore:
         `vector_cosine_ops` del índice HNSW del vivo. Si el operador de la
         consulta no coincide con el del índice, Postgres ignora el índice sin
         avisar y vuelve al sequential scan.
+
+        `precision` (o RAG_SEARCH_PRECISION): con "halfvec" se ordena por la
+        expresión casteada `embedding::halfvec(1536)`, que es la que indexa el
+        índice halfvec (vivo, bloque 4). Un índice de expresión solo lo usan las
+        consultas con LA MISMA expresión.
         """
-        distance = ChunkRow.embedding.cosine_distance(query_vector)
+        distance = distance_expression(
+            query_vector, precision or settings.rag_search_precision
+        )
         statement = (
             select(
                 ChunkRow.id,

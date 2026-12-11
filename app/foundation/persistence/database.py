@@ -26,9 +26,21 @@ class Base(DeclarativeBase):
     pass
 
 
+def server_settings() -> dict[str, str]:
+    """Parámetros de Postgres que la app fija en cada conexión (asyncpg los
+    manda al conectar). hnsw.ef_search solo si HNSW_EF_SEARCH está definido."""
+    if settings.hnsw_ef_search is None:
+        return {}
+    return {"hnsw.ef_search": str(settings.hnsw_ef_search)}
+
+
 @lru_cache
 def get_engine() -> AsyncEngine:
-    return create_async_engine(settings.database_url, pool_pre_ping=True)
+    return create_async_engine(
+        settings.database_url,
+        pool_pre_ping=True,
+        connect_args={"server_settings": server_settings()},
+    )
 
 
 @lru_cache

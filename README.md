@@ -978,6 +978,45 @@ HNSW es **aproximado**: no garantiza devolver los k vecinos exactos. `hnsw.ef_se
 
 Al terminar el vivo, los sintéticos se borran (`DELETE FROM documents WHERE document_type = 'synthetic_test';`) y se reconstruye el índice.
 
+### Vivo · bloque 4: índice `halfvec` (la mitad de espacio, los mismos resultados)
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/03_create_halfvec.sql
+uv run python -m scripts.compare_indexes_s08
+```
+
+`halfvec` guarda cada componente en **16 bits** (media precisión) en lugar de 32. La columna `embedding` no cambia: sigue en `vector(1536)` con precisión completa, y solo el **índice** se construye sobre la expresión casteada, `USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)`. Dos detalles: el doble paréntesis (es un índice de **expresión**) y la operator class de `halfvec`. La consecuencia: solo lo usan consultas que ordenen por **la misma expresión**; `ORDER BY embedding <=> ...` sin cast sigue yendo al índice `vector`.
+
+| | Tamaño | Construcción | Resultados (5 consultas, top-5) | Latencia |
+|---|--:|--:|---|--:|
+| `chunks_embedding_idx` (vector) | 235 MB | 29 s | referencia | 3,6-5,3 ms |
+| `chunks_embedding_halfvec_idx` | **117 MB** | 22 s | **25 de 25 iguales** (solo cambia el orden entre empates) | 2,2-5,2 ms |
+
+La mitad de espacio con los mismos resultados: con embeddings normalizados como los de OpenAI, la media precisión no cambia el ranking. Y con la misma RAM entra en caché un índice del doble de vectores. `compare_indexes_s08.py` elige cada índice sin borrar nada (por la expresión de la consulta) y verifica con `EXPLAIN` que cada plan usa el esperado. Ojo: todos los top-5 son sintéticos, por el problema de nodos inalcanzables del bloque 3.
+
+**Aplicado a la búsqueda con dos parámetros nuevos** (en el curso, «applied halfvec to search» cambia el código; acá es configurable):
+
+- **`RAG_SEARCH_PRECISION`** (`vector` por defecto, o `halfvec`): con `halfvec`, `ChunkStore.search` ordena por `embedding::halfvec(1536)` y usa el índice halfvec. Si ese índice no existe, la búsqueda igual funciona (sequential scan).
+- **`HNSW_EF_SEARCH`** (vacío por defecto = el default de pgvector, 40): se fija en **cada conexión** de la app (`server_settings` de asyncpg, en `app/foundation/persistence/database.py`). Antes no había forma de cambiarlo sin tocar código.
+
+### Dónde se aplica cada parámetro (llevar a la solución lo probado)
+
+Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en estos lugares del estimador:
+
+| Parámetro | Qué es | Dónde vive | Cómo se cambia |
+|---|---|---|---|
+| **`ef_search`** | Candidatos que explora HNSW por búsqueda (recall contra latencia) | `.env` → `HNSW_EF_SEARCH`; se aplica en `server_settings()` de [`app/foundation/persistence/database.py`](app/foundation/persistence/database.py) | `HNSW_EF_SEARCH=80` y reiniciar la app. Sin reiniciar, para probar: `SET hnsw.ef_search = 80;` en psql |
+| **Precisión del índice** (`vector` o `halfvec`) | Qué índice usa la búsqueda | `.env` → `RAG_SEARCH_PRECISION`; la expresión está en `distance_expression()` de [`app/generation/rag/store/repository.py`](app/generation/rag/store/repository.py) | `RAG_SEARCH_PRECISION=halfvec` (con el índice de `scripts/sql_s08/03_create_halfvec.sql` creado) |
+| **Métrica** (coseno, L2, producto interno) | Operador de la consulta | `distance_expression()` en [`repository.py`](app/generation/rag/store/repository.py) (`cosine_distance`) **y** la operator class del índice en `scripts/sql_s08/01_create_hnsw.sql` / `03_create_halfvec.sql` | En los **dos** lugares a la vez: `cosine_distance` ↔ `vector_cosine_ops`, `l2_distance` ↔ `vector_l2_ops`, `max_inner_product` ↔ `vector_ip_ops`. Si no coinciden, el índice se ignora sin aviso |
+| **`m` y `ef_construction`** | Conexiones por nodo y candidatos al construir el grafo | La línea `WITH (m = 16, ef_construction = 128)` de `scripts/sql_s08/01_create_hnsw.sql` y `03_create_halfvec.sql` | Editar el `WITH (...)` y reconstruir: `DROP INDEX ...` + el `CREATE INDEX` (o `REINDEX` para el mismo valor) |
+| **k** | Cuántos chunks devuelve la búsqueda | Default de `k` en `SearchRequest` de [`app/generation/rag/schemas.py`](app/generation/rag/schemas.py) (5, entre 1 y 50); `TOP_K` en `scripts/query_examples.py` | Lo manda quien llama en `POST /api/v1/search` (`{"k": 5}`); el default se cambia en el schema |
+| **Segmento a evaluar** (el `--where` de la herramienta) | El grupo de chunks | Columna `chunk_type` de `ChunkRow` en [`app/generation/rag/store/models.py`](app/generation/rag/store/models.py); los reales son `budget_component` (`BUDGET_COMPONENT` en `repository.py`) y los sintéticos `synthetic` | En la herramienta: `--where "chunk_type = 'budget_component'"`. Para filtrar en la búsqueda, un `WHERE chunk_type = ...` en `ChunkStore.search` (es un tema del vivo que el ejercicio pedía no adelantar) |
+| **Dimensión del vector** | 1536 (`text-embedding-3-small`) | `EMBEDDING_DIMENSION` en `models.py`, la migración `alembic/versions/0001_initial_schema.py` y el `halfvec(1536)` de los SQL | No se cambia en caliente: implica una migración nueva y **re-embeber todo el corpus** |
+| **`random_page_cost`** | Cuánto cree Postgres que cuesta leer «al azar» (decide si usa el índice) | `-c random_page_cost=1.1` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres` (recrea el contenedor; los datos quedan en el volumen). Para probar sin reiniciar: `SET random_page_cost = 1.1;` |
+| **Memoria de Postgres** (`shared_buffers`, `effective_cache_size`, `work_mem`, `maintenance_work_mem`, workers paralelos, `shm_size`) | Caché, memoria por operación y por build de índice | Bloque `command:` y `shm_size` del servicio `postgres` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres`. En producción se dimensionan según la RAM del servidor |
+
+**Regla práctica para llevar un valor probado:** primero probalo en una sesión (`SET ...` en psql o con la herramienta), medí antes y después con la misma muestra (misma semilla), y recién entonces llevalo al `.env`, a los SQL del índice o al `docker-compose.yml`. Los cambios de índice (`m`, `ef_construction`, precisión, métrica) implican reconstruirlo; los de `ef_search` y `random_page_cost`, no.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -1062,6 +1101,8 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `BOSS_MAX_ITERATIONS` | Rondas máximas del ACB (cada una = actor + crítico) | `3` |
 | `MODERATION_ENABLED` | Capa de moderación del guardrail de entrada (necesita `OPENAI_API_KEY`) | `true` |
 | `MODERATION_MODEL` | Modelo de moderación de OpenAI | `omni-moderation-latest` |
+| `HNSW_EF_SEARCH` | Candidatos por búsqueda HNSW, fijado en cada conexión (vacío = default de pgvector, 40) | vacío |
+| `RAG_SEARCH_PRECISION` | Índice que usa la búsqueda: `vector` o `halfvec` | `vector` |
 | `DATABASE_URL` | Postgres + pgvector de la Sesión 8 | `postgresql+asyncpg://estimator:estimator@localhost:5432/estimator` |
 | `CATALOG_PATH` | Catálogo de fuentes de la ingesta | `data/catalog/catalog.yaml` |
 | `INGESTION_DATA_ROOT` | Raíz de los datos que resuelve el loader | `data/seed` |
