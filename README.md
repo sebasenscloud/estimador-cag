@@ -15,6 +15,8 @@ Navegador → Streamlit (formulario) → POST /api/v1/estimate → FastAPI → I
                     └──────────── EstimationResult (JSON validado) ◄───────────┘
 ```
 
+> **Playbook reutilizable:** [`docs/PLAYBOOK_AI_ENGINEERING.md`](docs/PLAYBOOK_AI_ENGINEERING.md) resume los pasos técnicos y de arquitectura del curso como fases con checklist. Sirve para un proyecto nuevo y para auditar uno existente.
+
 ## Características
 
 - **Contrato tipado con Pydantic v2** (`app/domain/schemas/estimation.py`): request, response y el resultado estructurado (`EstimationResult`), con enums y validaciones. El cliente reutiliza las mismas clases.
@@ -999,6 +1001,54 @@ La mitad de espacio con los mismos resultados: con embeddings normalizados como 
 - **`RAG_SEARCH_PRECISION`** (`vector` por defecto, o `halfvec`): con `halfvec`, `ChunkStore.search` ordena por `embedding::halfvec(1536)` y usa el índice halfvec. Si ese índice no existe, la búsqueda igual funciona (sequential scan).
 - **`HNSW_EF_SEARCH`** (vacío por defecto = el default de pgvector, 40): se fija en **cada conexión** de la app (`server_settings` de asyncpg, en `app/foundation/persistence/database.py`). Antes no había forma de cambiarlo sin tocar código.
 
+### Vivo · bloque 5: monitoreo y mantenimiento
+
+Un índice no se crea y se olvida: hay que **ver** si se usa y **mantenerlo** a medida que el corpus cambia.
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/04_monitoring_queries.sql
+uv run python -m scripts.insert_synthetic_chunks_s08 100 --seed 85   # simula que el corpus crece
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/05_maintenance_cycle.sql
+```
+
+**Monitoreo** (`04_monitoring_queries.sql`). La consulta de referencia, para correr cada vez que algo esté «inexplicablemente lento»:
+
+```sql
+SELECT indexrelname AS index_name, idx_scan AS scans, last_idx_scan AS last_used,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE relname = 'chunks'
+ORDER BY idx_scan DESC;
+```
+
+| Índice | Scans | Tamaño | Lectura |
+|---|--:|--:|---|
+| `chunks_pkey` | 5.513 | 680 kB | |
+| `chunks_embedding_idx` (HNSW `vector`) | 5.279 | 235 MB | Se usa: el operador `<=>` coincide con `vector_cosine_ops` |
+| `ix_chunks_chunk_type` | 97 | 216 kB | |
+| `chunks_embedding_halfvec_idx` (HNSW `halfvec`) | 16 | 117 MB | Solo lo usan las consultas con `RAG_SEARCH_PRECISION=halfvec` |
+| `ix_chunks_document_id` | 0 | 216 kB | Sin uso todavía (lo usaría un filtro o un `JOIN` por documento) |
+| `ix_chunks_metadata_gin` | 0 | 3,4 MB | Sin uso todavía: lo van a usar los filtros de metadata de la sesión 9 (`metadata @> ...`) |
+
+`scans = 0` en un índice **vectorial** después de servir búsquedas es la señal del antipatrón del bloque 2 (operador desalineado) o de `random_page_cost` alto con los vectores en TOAST. Por eso el script también muestra la operator class de cada índice vectorial. Agregué dos consultas propias:
+- **Índices inválidos:** un `CREATE INDEX` o `REINDEX ... CONCURRENTLY` que se corta a la mitad deja un índice `INVALID`. Ocupa espacio y se actualiza en cada escritura, pero el planificador no lo usa. Resultado: ninguno.
+- **Tabla contra TOAST:** 11 MB de tabla, 238 MB de TOAST (los vectores) y **357 MB de índices**. Los índices ya ocupan más que los datos.
+
+**Mantenimiento** (`05_maintenance_cycle.sql`), después de insertar 100 chunks sintéticos (17 s, USD 0,0001):
+
+| Paso | Qué hace | Cuándo | Medido |
+|---|---|---|--:|
+| `ANALYZE chunks` | Recalcula las estadísticas del planificador (filas, distribución de valores). No bloquea | Después de cada carga grande, siempre | 8 s |
+| `VACUUM (VERBOSE, ANALYZE) chunks` | Además, recupera el espacio de las filas muertas que dejan `UPDATE` y `DELETE`. Acá no había nada que recuperar (casi todo son `INSERT`): lo importante es el hábito | Autovacuum bien configurado (o semanal) | 1,6 s |
+| `REINDEX INDEX CONCURRENTLY chunks_embedding_halfvec_idx` | Reconstruye el grafo HNSW sin bloquear búsquedas: crea un índice nuevo en paralelo y lo intercambia de forma atómica. Ocupa el doble de espacio mientras dura | Mensual, o cuando se degradan el recall o la latencia | 20,5 s |
+
+Lo que se observó:
+- **`ANALYZE` no fue instantáneo (8 s):** la muestra de estadísticas es de 30.000 filas (toda la tabla) y para cada una lee el vector del TOAST. El `ANALYZE` dentro del `VACUUM`, con todo ya en caché, tardó una fracción de eso.
+- **`last_analyze` cambió** y `n_live_tup` pasó de 30.060 a 30.160.
+- **`REINDEX CONCURRENTLY` conserva las estadísticas de uso** (Postgres 16): `idx_scan` siguió en 16. El índice quedó válido y del mismo tamaño (118 MB).
+
+**Por qué HNSW necesita `REINDEX`:** cada `INSERT` agrega un nodo al grafo existente, pero no lo reconstruye. Cada `DELETE` deja huecos que `VACUUM` repara. Con muchos cambios el grafo se degrada: peor recall y más latencia. Reconstruirlo lo deja como recién creado. Ojo: no arregla los nodos inalcanzables del bloque 3, porque esos salen de la **distribución** de los datos, no del desgaste.
+
 ### Dónde se aplica cada parámetro (llevar a la solución lo probado)
 
 Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en estos lugares del estimador:
@@ -1014,6 +1064,7 @@ Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en
 | **Dimensión del vector** | 1536 (`text-embedding-3-small`) | `EMBEDDING_DIMENSION` en `models.py`, la migración `alembic/versions/0001_initial_schema.py` y el `halfvec(1536)` de los SQL | No se cambia en caliente: implica una migración nueva y **re-embeber todo el corpus** |
 | **`random_page_cost`** | Cuánto cree Postgres que cuesta leer «al azar» (decide si usa el índice) | `-c random_page_cost=1.1` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres` (recrea el contenedor; los datos quedan en el volumen). Para probar sin reiniciar: `SET random_page_cost = 1.1;` |
 | **Memoria de Postgres** (`shared_buffers`, `effective_cache_size`, `work_mem`, `maintenance_work_mem`, workers paralelos, `shm_size`) | Caché, memoria por operación y por build de índice | Bloque `command:` y `shm_size` del servicio `postgres` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres`. En producción se dimensionan según la RAM del servidor |
+| **Mantenimiento** (`ANALYZE`, `VACUUM`, `REINDEX`) | Estadísticas del planificador, espacio de filas muertas y salud del grafo HNSW | Automático: autovacuum (parámetros `autovacuum_*`, agregables como flags `-c` en el `command:` de [`docker-compose.yml`](docker-compose.yml)). A mano: [`scripts/sql_s08/05_maintenance_cycle.sql`](scripts/sql_s08/05_maintenance_cycle.sql) | `ANALYZE` después de cada carga grande; `REINDEX INDEX CONCURRENTLY` mensual o ante degradación medida con [`04_monitoring_queries.sql`](scripts/sql_s08/04_monitoring_queries.sql) y la herramienta |
 
 **Regla práctica para llevar un valor probado:** primero probalo en una sesión (`SET ...` en psql o con la herramienta), medí antes y después con la misma muestra (misma semilla), y recién entonces llevalo al `.env`, a los SQL del índice o al `docker-compose.yml`. Los cambios de índice (`m`, `ef_construction`, precisión, métrica) implican reconstruirlo; los de `ef_search` y `random_page_cost`, no.
 
