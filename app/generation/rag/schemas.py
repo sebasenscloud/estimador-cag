@@ -130,3 +130,55 @@ class SearchResponse(BaseModel):
     k: int
     search_time_ms: int = Field(ge=0)
     results: list[SearchHit]
+
+
+# --- Sesión 9: comprensión de la consulta -------------------------------------
+
+Scale = Literal["pilot", "small", "medium", "large"]
+
+
+class EstimationQuery(BaseModel):
+    """Brief estructurado que se extrae de la transcripción de una reunión.
+
+    Una transcripción no es una consulta: está llena de digresiones. Se extrae
+    solo lo que orienta la búsqueda (qué construir, con qué, bajo qué
+    restricciones). Los campos de texto se componen en la consulta que se
+    embebe (`compose_search_text`); `sector` usa los mismos valores que la
+    metadata del corpus, así sirve directo como filtro del retriever.
+
+    Diferencias con el curso: `features` (el curso no lo tiene; sin él, las
+    funcionalidades pedidas se pierden al componer la consulta) y `sector`
+    cerrado al Literal del corpus en lugar de texto libre.
+    """
+
+    function: str = Field(
+        min_length=1,
+        max_length=200,
+        description="What the product is, in 3-8 words of technical English.",
+    )
+    features: list[str] = Field(
+        default_factory=list,
+        description="Functional capabilities requested, 2-6 words each, in English.",
+    )
+    technologies: list[str] = Field(
+        default_factory=list,
+        description="Technologies, services or integrations explicitly mentioned.",
+    )
+    sector: Sector | None = Field(
+        default=None,
+        description="Client sector, only if the meeting makes it clear; else null.",
+    )
+    scale: Scale | None = Field(
+        default=None, description="Project scale, only if inferable; else null."
+    )
+    country: str | None = Field(
+        default=None, description="Geographic scope if mentioned."
+    )
+    regulations: list[str] = Field(
+        default_factory=list,
+        description="Regulatory frameworks mentioned (GDPR, PSD2, HIPAA...).",
+    )
+    constraints: list[str] = Field(
+        default_factory=list,
+        description="Non-negotiable requirements: deadlines, budget, mandatory integrations.",
+    )

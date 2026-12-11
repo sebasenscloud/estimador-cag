@@ -1121,6 +1121,53 @@ Se borra en cualquier momento: `DELETE FROM documents WHERE document_type = 'his
 | Transcripción cruda | 3 × «Discovery & requirements» (workshops y definición de alcance), 0.575–0.587 | El vector de una reunión se parece a… la tarea de *hacer reuniones*. Prueba más del Fallo 1: la transcripción describe la conversación, no el producto |
 | Brief manual en inglés | 5 × «Checkout & Cart», incluida «Promotions & coupons: … loyalty points», 0.420–0.434 | El pedido de fidelización, que en el corpus de la Sesión 8 no tenía ninguna evidencia, ahora la tiene |
 
+### Vivo · paso 2: reformulación de la consulta
+
+Primera etapa del RAG: la transcripción cruda se convierte en un **brief estructurado** (`EstimationQuery`) y, con él, en una consulta corta en inglés técnico, que es lo que se embebe.
+
+```
+transcripción ──► LLM + Instructor ──► EstimationQuery ──► compose_search_text ──► embedding
+ (2000-3000 chars)  (prompt versionado)   function, features,    "Online store for a…        (~300 chars)
+                                          technologies, sector…   Features: … For the
+                                                                  ecommerce sector."
+```
+
+| Pieza | Dónde | Qué hace |
+|---|---|---|
+| `EstimationQuery` | [`schemas.py`](app/generation/rag/schemas.py) | `function`, `features`, `technologies`, `sector`, `scale`, `country`, `regulations`, `constraints`. `sector` usa el mismo `Literal` que el corpus, así sirve directo como filtro en el paso siguiente |
+| Prompt versionado | [`prompts/query_reformulation/v1/`](app/foundation/prompts/query_reformulation/v1/) | `system.j2` (extracción) y `rewrite.j2` (fallback). Regla central: ante la duda, campo vacío; un campo inventado es peor que uno vacío |
+| `reformulate_query` | [`query_reformulator.py`](app/generation/rag/query_reformulator.py) | Escalón 1: extracción con Instructor. Escalón 2: si falla, reescritura libre en una oración (log `reformulation_fallback`). Si también falla: `ReformulationError` |
+| `compose_search_text` | idem | Arma el texto a embeber con `function`, `features`, `technologies`, `sector` y `regulations`. Deja afuera `scale`, `country` y `constraints`: no aparecen en los chunks y diluyen el vector (siguen en el brief para la generación) |
+| `REFORMULATION_MODEL` | `.env` | Modelo del reformulador (vacío = `LLM_MODEL`) |
+
+**Diferencias con el curso.** Agregamos `features`: el schema del curso no lo tiene, y sin él lo que el cliente pide («loyalty points», «card checkout») se pierde al armar la consulta. `sector` está cerrado a los valores del corpus en vez de texto libre, así no hace falta mapearlo después. Usamos nuestro wrapper (Instructor + LiteLLM) en lugar de la Responses API.
+
+**Medición: tres caminos sobre las mismas transcripciones.** El bloque central del vivo. Misma base (297 chunks), mismo embedder y sin filtros; lo único que cambia es la consulta:
+
+```bash
+uv run python -m scripts.compare_reformulation_s09
+```
+
+| Transcripción | Consulta | Chars | Mejor distancia | Media top-5 | Ruido «Project Management» en top-10 |
+|---|---|---|---|---|---|
+| 01 clara (finance) | cruda | 1975 | 0.415 | 0.442 | 10% |
+| | **estructurada** | 431 | **0.155** | **0.226** | 0% |
+| | HyDE | 1773 | 0.256 | 0.295 | 0% |
+| 02 ambigua (ecommerce) | cruda | 2854 | 0.575 | 0.592 | 30% |
+| | **estructurada** | 200 | 0.456 | 0.467 | 0% |
+| | HyDE | 1672 | **0.369** | **0.377** | 0% |
+| 03 difícil (healthcare) | cruda | 2397 | 0.477 | 0.487 | 50% |
+| | **estructurada** | 321 | **0.262** | **0.267** | 0% |
+| | HyDE | 1723 | 0.267 | 0.270 | 0% |
+
+Lectura:
+
+- **La transcripción cruda siempre pierde.** Cuanto más divaga la reunión, más tareas de «Discovery & requirements» trae (10% → 30% → 50%): se parece a *una reunión*, no al producto.
+- **Estructurada y HyDE quedan parejas.** HyDE gana en la ambigua porque escribe un documento con la misma forma que los chunks («Component… Tech stack… hours»), y eso acerca por forma, no solo por contenido. Pero la estructurada es 5 a 8 veces más corta, deja un JSON que se puede inspeccionar y su `sector` sirve para filtrar. Por eso el servicio usa la estructurada y HyDE queda solo como contraste, igual que en el curso.
+- **El sector acertó en el 100% de los top-10 con las tres consultas**, porque el corpus está bien separado por sector. Los filtros del paso siguiente no son para este caso, sino para cuando el corpus crezca y los sectores se mezclen.
+- **Iteración del prompt (v1).** En la primera corrida el brief traía «Tech stack: email notifications» (una feature, no una tecnología) y como restricción «Estimation due within one week» (logística de la reunión). Ajustamos las reglas de `technologies`, `constraints` y de qué hacer con las features dudosas (se incluyen como escenarios; solo se excluyen las descartadas). Las distancias variaron ±0.02 entre corridas: el LLM no es determinístico, así que una diferencia de ese tamaño no es una mejora.
+- **Fallback:** 0 de 6 llamadas. El curso marca más de un 5% como señal de un problema con el prompt o el schema.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

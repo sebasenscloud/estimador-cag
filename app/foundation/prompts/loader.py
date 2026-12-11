@@ -126,3 +126,19 @@ def render_summary_prompt(
     system = environment.get_template("system.j2").render(**context).strip()
     user = environment.get_template("user.j2").render(**context).strip()
     return system, user
+
+
+def render_query_reformulation_prompt(sectors: list[str], version: str = "v1") -> str:
+    """System prompt del reformulador (Sesión 9): transcripción → EstimationQuery.
+
+    `sectors` son los valores válidos del corpus: el prompt los enumera para
+    que el modelo elija uno o null, nunca un sector inventado.
+    """
+    environment = _get_environment(version, family="query_reformulation")
+    return environment.get_template("system.j2").render(sectors=sectors).strip()
+
+
+def render_query_rewrite_prompt(version: str = "v1") -> str:
+    """System prompt del fallback: reescritura libre en una sola consulta."""
+    environment = _get_environment(version, family="query_reformulation")
+    return environment.get_template("rewrite.j2").render().strip()

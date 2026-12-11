@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://estimator:estimator@localhost:5432/estimator"
     )
+    # Sesión 9 · reformulador: modelo que convierte la transcripción en el brief
+    # (vacío = LLM_MODEL). Conviene uno barato y rápido: es una extracción.
+    reformulation_model: str | None = None
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 
