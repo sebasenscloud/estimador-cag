@@ -1,3 +1,6 @@
+from typing import Literal
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -67,8 +70,28 @@ class Settings(BaseSettings):
     # El curso usa gpt-4o-mini y claude-sonnet-4-5; por defecto usamos Haiku.
     propositional_chunker_model: str | None = None
     contextual_chunker_model: str | None = None
+    # Sesión 8 · Postgres + pgvector (docker compose up -d postgres). Driver
+    # asyncpg: el async oficial recomendado por SQLAlchemy 2.0.
+    # Sesión 8 · búsqueda vectorial. Valores probados con pgvector-health se
+    # aplican acá (ver README, "Dónde se aplica cada parámetro"):
+    # - hnsw_ef_search: candidatos que explora HNSW en cada búsqueda (vacío =
+    #   default de pgvector, 40). Se fija en cada conexión de la app.
+    # - rag_search_precision: "vector" usa el índice de precisión completa;
+    #   "halfvec" ordena por embedding::halfvec(1536) y usa el índice halfvec
+    #   (la mitad de tamaño). Sin ese índice, igual funciona (sequential scan).
+    hnsw_ef_search: int | None = None
+    rag_search_precision: Literal["vector", "halfvec"] = "vector"
+    database_url: str = (
+        "postgresql+asyncpg://estimator:estimator@localhost:5432/estimator"
+    )
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
+
+    @field_validator("hnsw_ef_search", mode="before")
+    @classmethod
+    def empty_means_pgvector_default(cls, value):
+        """HNSW_EF_SEARCH= (vacío) → None: se usa el default de pgvector (40)."""
+        return None if value in ("", None) else value
 
 
 settings = Settings()

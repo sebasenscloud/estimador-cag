@@ -1,22 +1,26 @@
 """Embeddings: POST /api/v1/embeddings/ingest y /compare.
 
-- ingest: presupuestos → chunks (estructural) → vectores.
-- compare: varias estrategias de chunking sobre los mismos presupuestos.
+- ingest (Sesión 8): persiste UN presupuesto como documento + chunks con su
+  embedding, en una sola transacción, y devuelve ids y métricas (ya no los
+  vectores). Un source_path repetido → 409 con el id existente.
+- compare (Sesión 7): varias estrategias de chunking sobre los mismos
+  presupuestos, en memoria.
 
-Router fino: orquesta chunker → embedder → respuesta y traduce fallas a
-códigos HTTP. Sin lógica de negocio. Los vectores vuelven por HTTP y NO se
-guardan: la persistencia en pgvector y el retriever son de la Sesión 8.
+Router fino: traduce las excepciones del servicio a códigos HTTP; la
+orquestación chunk → embed → persist vive en RagIngestService.
 
-Basado en app/api/embeddings.py del curso (session_07_live). Diferencias:
-prefijo /api/v1 como el resto de la API, y sin OPENAI_API_KEY responde 503
-(servicio no disponible, con el motivo) en lugar de un 500 genérico.
+Basado en app/api/embeddings.py del curso. Diferencias: prefijo /api/v1;
+sin OPENAI_API_KEY responde 503 con el motivo, y si falla la API de
+embeddings o la base, 502 (el curso: 500 genérico).
 """
 
 from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 
+from app.foundation.persistence.database import get_sessionmaker
 from app.generation.rag.analysis.comparison import (
     ChunkingComparator,
     CompareRequest,
@@ -27,20 +31,12 @@ from app.generation.rag.chunking.strategies import (
     API_STRATEGIES,
     build_chunkers,
 )
-from app.generation.rag.chunking.structural import JSONStructuralChunker
-from app.generation.rag.embedding.embedder import (
-    MissingOpenAIKeyError,
-    OpenAIEmbedder,
-    estimated_cost_usd,
-)
-from app.generation.rag.schemas import IngestRequest, IngestResponse, IngestStats
+from app.generation.rag.embedding.embedder import MissingOpenAIKeyError, OpenAIEmbedder
+from app.generation.rag.ingest_service import DuplicateDocumentError, RagIngestService
+from app.generation.rag.schemas import IngestRequest, IngestResponse
 
 logger = structlog.get_logger()
 router = APIRouter(prefix="/api/v1/embeddings", tags=["embeddings"])
-
-
-def get_chunker() -> JSONStructuralChunker:
-    return JSONStructuralChunker()
 
 
 def get_embedder() -> OpenAIEmbedder:
@@ -51,21 +47,48 @@ def get_embedder() -> OpenAIEmbedder:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-@router.post("/ingest", response_model=IngestResponse)
-def ingest(
-    request: IngestRequest,
-    chunker: Annotated[JSONStructuralChunker, Depends(get_chunker)],
+def get_ingest_service(
     embedder: Annotated[OpenAIEmbedder, Depends(get_embedder)],
-) -> IngestResponse:
-    """Chunkea los presupuestos, embebe cada chunk y devuelve vectores y estadísticas."""
-    chunks = chunker.chunk(request.budgets)
+) -> RagIngestService:
+    return RagIngestService(embedder=embedder, session_factory=get_sessionmaker())
+
+
+@router.post(
+    "/ingest",
+    response_model=IngestResponse,
+    responses={409: {"description": "Documento ya ingerido: devuelve su document_id"}},
+)
+async def ingest(
+    request: IngestRequest,
+    service: Annotated[RagIngestService, Depends(get_ingest_service)],
+) -> IngestResponse | JSONResponse:
+    """Persiste un presupuesto como documento + chunks embebidos (una transacción)."""
     logger.info(
         "embeddings_ingest_received",
-        total_budgets=len(request.budgets),
-        total_chunks=len(chunks),
+        source_path=request.source_path,
+        document_type=request.document_type,
     )
     try:
-        embedded = embedder.embed_many(chunks)
+        return await service.ingest(
+            source_path=request.source_path,
+            document_type=request.document_type,
+            budget=request.content,
+        )
+    except DuplicateDocumentError as duplicate:
+        # JSONResponse (no HTTPException) para respetar la forma del enunciado:
+        # {"detail": ..., "document_id": ...} en el nivel superior.
+        logger.info(
+            "embeddings_ingest_duplicate",
+            source_path=request.source_path,
+            document_id=duplicate.document_id,
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Document already ingested",
+                "document_id": duplicate.document_id,
+            },
+        )
     except Exception as error:
         logger.error(
             "embeddings_ingest_failed",
@@ -73,18 +96,9 @@ def ingest(
             error=str(error)[:300],
         )
         raise HTTPException(
-            status_code=502, detail="Falló la API de embeddings."
+            status_code=502,
+            detail="Falló la ingesta (API de embeddings o base de datos).",
         ) from error
-
-    total_tokens = sum(chunk.token_count for chunk in embedded)
-    stats = IngestStats(
-        total_budgets=len(request.budgets),
-        total_chunks=len(embedded),
-        total_tokens=total_tokens,
-        estimated_cost_usd=estimated_cost_usd(total_tokens),
-    )
-    logger.info("embeddings_ingest_done", **stats.model_dump())
-    return IngestResponse(chunks=embedded, stats=stats)
 
 
 def get_optional_embedder() -> OpenAIEmbedder | None:

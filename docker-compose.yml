@@ -1,0 +1,45 @@
+# Sesión 8 · Postgres con pgvector para la persistencia del RAG.
+#
+# Solo levanta la base: el servicio IA sigue corriendo con `uv run uvicorn`
+# en tu máquina y se conecta por localhost:5432 (DATABASE_URL en el .env).
+#
+#   docker compose up -d postgres
+#   docker compose exec postgres psql -U estimator -d estimator -c "SELECT version();"
+services:
+  postgres:
+    # Postgres 16 con la extensión `vector` ya compilada: se activa con un
+    # solo CREATE EXTENSION (lo hace la primera migración de Alembic).
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: estimator
+      POSTGRES_USER: estimator
+      POSTGRES_PASSWORD: estimator
+    # Vivo Sesión 8: tuning para construir índices HNSW. El build en paralelo
+    # usa memoria compartida (shm_size). Valores conservadores de desarrollo;
+    # en producción escalan con la RAM del host (regla práctica:
+    # shared_buffers ~25% de la RAM, effective_cache_size ~75%,
+    # maintenance_work_mem lo que necesite un build sin ahogar al resto).
+    # random_page_cost=1.1: el default (4) es para discos mecánicos y, con los
+    # vectores guardados en TOAST (fuera de la tabla principal), hacía que el
+    # planificador eligiera sequential scan en lugar del índice HNSW.
+    shm_size: 1gb
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c effective_cache_size=1536MB
+      -c work_mem=64MB
+      -c maintenance_work_mem=512MB
+      -c max_parallel_maintenance_workers=2
+      -c random_page_cost=1.1
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U estimator -d estimator"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:

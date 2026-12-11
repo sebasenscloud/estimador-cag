@@ -15,6 +15,8 @@ Navegador → Streamlit (formulario) → POST /api/v1/estimate → FastAPI → I
                     └──────────── EstimationResult (JSON validado) ◄───────────┘
 ```
 
+> **Playbook reutilizable:** [`docs/PLAYBOOK_AI_ENGINEERING.md`](docs/PLAYBOOK_AI_ENGINEERING.md) resume los pasos técnicos y de arquitectura del curso como fases con checklist. Sirve para un proyecto nuevo y para auditar uno existente.
+
 ## Características
 
 - **Contrato tipado con Pydantic v2** (`app/domain/schemas/estimation.py`): request, response y el resultado estructurado (`EstimationResult`), con enums y validaciones. El cliente reutiliza las mismas clases.
@@ -745,11 +747,7 @@ uv run python -m scripts.compare --text-a "OAuth 2.0 authentication backend for 
 
 Con los datos de ejemplo: 17 presupuestos → **60 chunks, 5.970 tokens: embeberlos todos cuesta USD 0,00012**.
 
-```bash
-curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: application/json' \
-     -d "{\"budgets\": $(cat data/budgets_sample.json)}"
-# → {chunks: [{chunk_id, text, metadata, token_count, embedding: [1536 floats]}], stats: {...}}
-```
+En la Sesión 7 `POST /api/v1/embeddings/ingest` recibía una lista de presupuestos y devolvía los chunks con sus vectores; desde la Sesión 8 persiste un presupuesto por request en pgvector (ver «Paso 4 · Ingesta persistente»).
 
 Diferencias con el curso: prefijo `/api/v1` como el resto de la API; sin `OPENAI_API_KEY` responde 503 con el motivo (el curso, 500 genérico), y si falla la API de embeddings, 502.
 
@@ -803,6 +801,272 @@ Diferencias con el curso:
 - El caché de prompts de contextual retrieval (`cache_control` sobre el documento padre) tiene un mínimo de tokens por bloque; nuestros presupuestos serializados son más cortos, así que con este corpus no se activa. Con documentos reales, sí.
 - Oraciones con una regex (`split_sentences`) en lugar de NLTK punkt, que descarga datos en tiempo de ejecución.
 - El comparador funciona sin embedder para las estadísticas de las estrategias locales; solo las consultas y semantic necesitan `OPENAI_API_KEY`.
+
+## Sesión 8: pgvector y búsqueda semántica
+
+Persistir el pipeline de la Sesión 7 en PostgreSQL + pgvector y exponer una búsqueda semántica por SQL. Referencias: el ejercicio previo del curso («Migración a pgvector + endpoint de búsqueda») y la rama `session_08_live`.
+
+### Paso 1 · Postgres con pgvector
+
+`docker-compose.yml` levanta solo la base (imagen `pgvector/pgvector:pg16`: Postgres 16 con la extensión `vector` ya compilada, con volumen persistente y healthcheck). El servicio IA sigue corriendo con `uv` y se conecta por `DATABASE_URL` (por defecto `postgresql+asyncpg://estimator:estimator@localhost:5432/estimator`).
+
+```bash
+docker compose up -d postgres
+docker compose exec postgres psql -U estimator -d estimator -c "SELECT version();"
+```
+
+Dependencias nuevas: SQLAlchemy 2, `asyncpg` (el driver async que recomienda SQLAlchemy para Postgres), `pgvector` (registra el tipo `vector` en SQLAlchemy y expone `cosine_distance`, `l2_distance` y `max_inner_product`) y Alembic (migraciones).
+
+### Paso 2 · Alembic (migraciones async)
+
+El esquema de la base se versiona como código: cada cambio es una migración en `alembic/versions/` con `upgrade()` y `downgrade()`, y `alembic upgrade head` deja cualquier base (la tuya, la CI, producción) en la última versión, registrada en la tabla `alembic_version`.
+
+```bash
+uv run alembic upgrade head      # aplicar las migraciones
+uv run alembic current           # en qué versión está la base
+uv run alembic check             # ¿los modelos ORM coinciden con la base?
+```
+
+Se inicializó con la plantilla async (`alembic init -t async`, driver `asyncpg`; SQLAlchemy necesita `greenlet` para su motor async, por eso la dependencia es `sqlalchemy[asyncio]`). Dos ajustes en `alembic/env.py`: la URL sale de `DATABASE_URL` (la misma configuración que la app, no un valor fijo en `alembic.ini`), y se registra el tipo `vector` de pgvector en el dialecto; sin eso, al leer la base Alembic no reconoce las columnas vectoriales y `alembic check` genera migraciones incoherentes. `target_metadata` es la metadata de los modelos ORM (`app/generation/rag/store/models.py`, sobre la `Base` de `app/foundation/persistence/database.py`).
+
+### Paso 3 · Esquema: documents + chunks
+
+La migración `0001_initial_schema` activa la extensión `vector` y crea dos tablas con los nombres del enunciado:
+
+| Tabla | Columnas | Índices |
+|---|---|---|
+| `documents` | `id`, `source_path`, `document_type`, `ingested_at`, `metadata` JSONB | `ix_documents_source_path` |
+| `chunks` | `id`, `document_id` → `documents.id` `ON DELETE CASCADE`, `chunk_type`, `content`, `embedding vector(1536)` (nullable), `metadata` JSONB, `created_at` | `ix_chunks_document_id`, `ix_chunks_chunk_type`, `ix_chunks_metadata_gin` (GIN) |
+
+`alembic check` confirma que los modelos ORM y la migración coinciden («No new upgrade operations detected»), y la migración se puede revertir (`alembic downgrade base`). Como la CI no tiene Postgres, los tests revisan los modelos y el SQL que genera la migración en modo offline (`alembic upgrade --sql`), incluido que **no** haya índice vectorial. En los modelos el atributo se llama `metadata_` porque `metadata` está reservado en la clase declarativa de SQLAlchemy; la columna sí se llama `metadata`.
+
+### Paso 4 · Ingesta persistente: `POST /api/v1/embeddings/ingest`
+
+El endpoint deja de devolver chunks y vectores: **persiste un presupuesto** y devuelve identificadores y métricas.
+
+```bash
+curl -X POST localhost:8000/api/v1/embeddings/ingest -H 'Content-Type: application/json' -d '{
+  "source_path": "data/budgets_sample.json#BUD-2024-001",
+  "document_type": "historical_budget",
+  "content": { ...el JSON completo del presupuesto... }
+}'
+# 200 → {"document_id": 1, "chunks_created": 4, "embedding_dimension": 1536, "ingestion_time_ms": 2528}
+# 409 → {"detail": "Document already ingested", "document_id": 1}   (mismo source_path)
+```
+
+`RagIngestService` (`app/generation/rag/ingest_service.py`) hace todo **dentro de una sola sesión async y una sola transacción**: verifica que el `source_path` no exista (si existe, 409 con el id), crea la fila en `documents` (flush: ya tiene id, sin commit), corre el chunker estructural, embebe **todos los chunks en un lote** y los inserta con `add_all`, y commitea al final. Si la API de embeddings falla después de crear el documento, la transacción se deshace y **no queda un documento huérfano sin chunks** (hay un test que lo verifica contra Postgres). El `ChunkStore` (`store/repository.py`) nunca abre ni commitea sesiones: la transacción es de quien llama. El embedder de OpenAI es síncrono y se corre en un hilo (`asyncio.to_thread`) para no frenar el event loop.
+
+La guarda de duplicados es «chequear y después insertar»: dos ingestas idénticas simultáneas podrían colarse. Alcanza para esta escala; el arreglo robusto sería un índice `UNIQUE` sobre `source_path`.
+
+**Tests contra Postgres real** (`tests/test_rag_ingest_persist.py`): crean una base aparte (`estimator_test`), le aplican la migración y verifican la ingesta, el 409, el rollback y el borrado en cascada, con embeddings falsos. Sin Postgres (la CI) se saltean.
+
+Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY` responde 503 con el motivo y, si falla la API de embeddings o la base, 502 (el curso: 500 genérico); el documento se inserta antes de embeber, siguiendo el orden del enunciado.
+
+### Paso 5 · Búsqueda semántica: `POST /api/v1/search`
+
+```bash
+curl -X POST localhost:8000/api/v1/search -H 'Content-Type: application/json' \
+     -d '{"query": "REST API with OAuth authentication for fintech sector", "k": 3}'
+# → {"query": ..., "k": 3, "search_time_ms": 1173, "results": [
+#      {"chunk_id": 1, "document_id": 1, "chunk_type": "budget_component",
+#       "content": "...Component: OAuth 2.0 authentication backend...", "distance": 0.3898,
+#       "metadata": {"chunk_id": "BUD-2024-001::AUTH-001", "client_sector": "finance", ...}}, ...]}
+```
+
+`SemanticRetriever` (`app/generation/rag/retriever.py`) embebe la consulta con **el mismo modelo** que la ingesta (`text-embedding-3-small`; embeddings de modelos distintos no son comparables) y el `ChunkStore` ordena en SQL por `ChunkRow.embedding.cosine_distance(query_vector)`, el operador `<=>` de pgvector: distancia coseno, más chica es más parecido. `k` va de 1 a 50 (fuera de rango, 422) y un corpus vacío devuelve 200 sin resultados. `search_time_ms` incluye el embedding de la consulta: en la prueba real, casi todo el segundo es el viaje a OpenAI.
+
+**Sin índice, sequential scan.** El plan de Postgres lo confirma: `Seq Scan on chunks` y un `Sort` por `embedding <=> $0`, es decir, compara la consulta contra todos los chunks. Con decenas de documentos es aceptable; medirlo así es el punto de partida del vivo.
+
+Diferencias con el curso: prefijo `/api/v1`; sin `OPENAI_API_KEY`, 503 y, si falla la API o la base, 502; la consulta usa `vector` (el `halfvec` de `session_08_live` es un cambio del vivo, bloque 4).
+
+### Paso 6 · `query_examples.py` y las decisiones de esquema
+
+```bash
+docker compose up -d postgres && uv run alembic upgrade head
+uv run uvicorn app.main:app --port 8000                       # en otra terminal
+uv run python -m scripts.query_examples | tee output_examples.txt
+```
+
+El script ingiere `data/budgets_sample.json` (17 presupuestos → 60 chunks; idempotente: los ya ingeridos dan 409 y se saltean) y llama a `POST /api/v1/search` con cinco consultas. Imprime el top-5 con `chunk_id`, distancia (4 decimales), `chunk_type`, el id trazable, el nombre del componente y los primeros 120 caracteres del contenido. La salida real está en [`output_examples.txt`](output_examples.txt):
+
+| Ángulo | Consulta | Top-1 (distancia) | Lectura |
+|---|---|---|---|
+| Match directo | REST API … JWT … financial sector | OAuth 2.0 authentication backend (0,4109) | Encuentra el componente esperado |
+| Reformulación | secure backend … token-based access … banking | El mismo (0,4074) | Captura significado, no palabras: sin compartir «OAuth», «JWT» ni «fintech», queda incluso más cerca |
+| Dominio distinto | mobile application for restaurant reservations | Delivery slot booking (0,5691) | Lo más parecido que hay (reservas de turnos), pero lejos: su mejor resultado está más lejos que el quinto de las dos primeras consultas (0,5257 y 0,5363) |
+| Ambigua | integration with external system | SCADA dashboard integration (0,5980) | Sin ganador: los cinco primeros entre 0,598 y 0,615 |
+| Muy específica | monolith to microservices … Kubernetes | Anti-corruption layer to legacy channels (0,5617) | Encuentra el presupuesto de descomposición del monolito, con su segundo componente (strangler migration) en el puesto 2 |
+
+**(a) ¿Por qué dos tablas y no una?** Un presupuesto produce N chunks. Con una sola tabla, la metadata del documento (origen, tipo, fecha) se repetiría en cada fila: más datos, y si cambia hay que actualizarla N veces sin que la base lo garantice. Con `documents` → `chunks` y `ON DELETE CASCADE`, la procedencia vive una sola vez, la integridad referencial la asegura Postgres y borrar un presupuesto borra sus chunks.
+
+**(b) ¿Por qué metadata como JSONB y no como columnas?** Lo estable va en columnas tipadas (`document_type`, `chunk_type`, fechas). Lo variable o lo que el chunker enriquece (sector, tecnología, horas, complejidad, el id trazable) cambia con cada estrategia de chunking: en JSONB se agrega sin migrar el esquema, y el índice GIN permite consultar por cualquier clave (`metadata->>'client_sector'`). Si un campo se vuelve estable y se filtra siempre, se promueve a columna.
+
+**(c) ¿Por qué `cosine_distance` y no L2 ni producto interno?** Los embeddings de OpenAI vienen normalizados (norma 1), así que los tres dan el mismo ranking. Elegimos coseno por ser la convención en RAG y, sobre todo, para alinear la consulta con la operator class `vector_cosine_ops` del índice HNSW del vivo: si el operador de la consulta (`<=>`) no coincide con el del índice, Postgres **ignora el índice sin avisar** y vuelve al sequential scan.
+
+**(d) ¿Por qué todavía no hay índice vectorial?** A propósito. Con 60 chunks el sequential scan (comparar la consulta contra todos) es exacto y rápido: los ~400 ms de cada búsqueda son casi todos el viaje a OpenAI. Medir así primero da la línea de base; el índice HNSW es aproximado (cambia exactitud por velocidad) y sus parámetros (`m`, `ef_construction`, `ef_search`) solo se pueden ajustar con números de antes y después, que es lo que se hace en el vivo.
+
+### Vivo · bloque 1: línea de base y tuning de Postgres
+
+Antes de crear un índice hay que medir **sin** él. Con los 60 chunks reales un sequential scan tarda ~3 ms y no hay nada que mejorar, así que se engorda el corpus con chunks sintéticos **con embeddings reales** (vectores al azar no tendrían la geometría del corpus: el recall y los vecinos cercanos no significarían nada).
+
+```bash
+uv run python -m scripts.measure_baseline_s08                     # latencia SQL de las 5 consultas
+uv run python -m scripts.insert_synthetic_chunks_s08 30000 --seed 8
+uv run python -m scripts.report_index_sizes_s08                   # índices: tipo, tamaño, uso
+```
+
+`measure_baseline_s08` embebe las cinco consultas de `query_examples` **una vez** y mide solo el SQL (el mismo `ChunkStore.search` de `/search`): el viaje a OpenAI no lo cambia ningún índice. Los sintéticos cuelgan de un documento `document_type = 'synthetic_test'` y se borran en cascada con `DELETE FROM documents WHERE document_type = 'synthetic_test';`.
+
+| Corpus | Latencia SQL media (sin índice) |
+|---|--:|
+| 60 chunks reales | ~3 ms |
+| 30.060 chunks (tabla de 248 MB) | **~141 ms** |
+
+La carga de 30.000 chunks tardó 236 s y costó USD 0,024 (1,18 M tokens).
+
+**Tuning de Postgres** (`docker-compose.yml`), pensado para construir y consultar índices HNSW:
+
+| Parámetro | Valor | Para qué |
+|---|---|---|
+| `maintenance_work_mem` | 512MB | Memoria de `CREATE INDEX`, `VACUUM` y `REINDEX` (default 64 MB). Si el grafo HNSW no entra, el build sigue en disco y es mucho más lento |
+| `max_parallel_maintenance_workers` | 2 | Procesos que ayudan a construir el índice en paralelo |
+| `shm_size` (Docker) | 1gb | Memoria compartida para esos workers; el default de Docker (64 MB) hace fallar los builds en paralelo |
+| `shared_buffers` | 512MB | Caché propia de Postgres: que el grafo del índice viva en RAM. En producción, ~25% de la RAM |
+| `effective_cache_size` | 1536MB | Pista para el planificador sobre cuánto cabe en memoria; con más, se anima a usar índices. ~75% de la RAM |
+| `work_mem` | 64MB | Memoria por operación dentro de una consulta (el `Sort` del sequential scan). Se usa por operación y por conexión: moderado |
+| `random_page_cost` | 1.1 | Costo relativo de una lectura al azar (la de un índice). El default (4) es para discos mecánicos; en SSD, ~1,1. Ver bloque 2 |
+
+Valores conservadores de desarrollo; en producción escalan con la RAM del servidor. Recrear el contenedor no borra datos (viven en el volumen).
+
+### Vivo · bloque 2: índice HNSW y el antipatrón del operador
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/01_create_hnsw.sql
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/02_test_antipatron.sql
+uv run python -m scripts.measure_baseline_s08 && uv run python -m scripts.report_index_sizes_s08
+```
+
+`01_create_hnsw.sql` crea `chunks_embedding_idx` con `USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 128)`: `m` son las conexiones por nodo del grafo (más recall, más memoria), `ef_construction` los candidatos al construir (mejor grafo, build más lento; el default de pgvector es 64) y `vector_cosine_ops` la operator class de coseno, que tiene que coincidir con el `<=>` de las consultas. Sobre 30.060 chunks se construyó en **29 s** y ocupa **235 MB**, casi lo mismo que la tabla (248 MB): HNSW no es gratis.
+
+| | Latencia SQL media | Plan |
+|---|--:|---|
+| Sin índice | ~141 ms | `Seq Scan` + `Sort` |
+| Con HNSW | **~3,6 ms** (~39× más rápido) | `Index Scan using chunks_embedding_idx` |
+
+**El antipatrón silencioso** (`02_test_antipatron.sql`): con `<=>` la consulta usa el índice (18 ms); con `<->` (distancia L2, que no coincide con `vector_cosine_ops`) Postgres hace **sequential scan sin ningún error ni aviso** (2.943 ms). Solo lo delatan `EXPLAIN ANALYZE` o las estadísticas: un índice vectorial con `idx_scan = 0` después de servir búsquedas es casi siempre esto.
+
+**Hallazgo propio: el planificador no usaba el índice.** Recién creado, incluso la consulta con `<=>` hacía sequential scan (`idx_scan = 0`). Con `enable_seqscan = off` el índice funcionaba (46 ms), así que el problema era la estimación de costos: cada vector de 1536 dimensiones ocupa ~6 KB y Postgres lo guarda en **TOAST**, fuera de la tabla principal (11 MB de tabla contra 238 MB de TOAST). El planificador estimaba el sequential scan sobre esos 11 MB, sin el costo de leer los vectores, y le parecía más barato que el índice. La corrección es **`random_page_cost = 1.1`** en el `docker-compose`: el default (4) modela discos mecánicos; en SSD lo estándar es ~1,1, y con ese valor el planificador elige el HNSW. El índice vive solo en la base (se crea con el snippet, como en el vivo del curso).
+
+### Vivo · bloque 3: barrido de `ef_search` y un hallazgo (nodos inalcanzables)
+
+```bash
+uv run python -m scripts.sweep_ef_search_s08          # recall@5
+uv run python -m scripts.sweep_ef_search_s08 --k 10   # recall@10
+```
+
+HNSW es **aproximado**: no garantiza devolver los k vecinos exactos. `hnsw.ef_search` es cuántos candidatos explora cada búsqueda (default 40): más candidatos, más recall y más latencia. El script toma como **verdad de fondo** un sequential scan forzado (`SET LOCAL enable_indexscan = off`, exacto por definición), barre `ef_search` en 10, 20, 40, 80, 120 y 200, y marca con ★ el valor más chico con recall a menos de 0,005 del mejor.
+
+**Lo que esperábamos:** el recall sube con `ef_search` hasta saturar y la latencia sigue creciendo; se elige el codo de la curva.
+
+**Lo que salió:** recall **0,960 plano** en todos los valores (con k=5 y k=10) y latencias de 3 a 6 ms. La curva no tiene codo porque el problema no era de exploración. Investigando:
+
+1. La consulta del monolito pierde siempre su mejor resultado: el chunk real 54 («Anti-corruption layer to legacy channels», distancia 0,5617). El índice devuelve los cinco sintéticos que le siguen (0,5905 en adelante), **incluso con `ef_search = 1000`**, el máximo.
+2. **Nodos inalcanzables:** buscando cada chunk real con **su propio vector** (debería volver él mismo, a distancia 0), **39 de 60 no se encuentran** con `ef_search = 40`, y 20 siguen sin encontrarse con 1000 (`scripts/sql_s08/06_reachability.sql`). El índice devuelve un sintético a ~0,25.
+3. Los vectores están sanos (norma 1, 1536 dimensiones). Un índice con `m = 32, ef_construction = 256` casi no mejora (35 inalcanzables) y tarda el doble en construirse (58 s).
+
+**Explicación probable** (no confirmada del todo): los 30.000 sintéticos salen de 5 plantillas con pocos rellenos, son casi duplicados y forman un bloque muy denso, 500 veces más grande que el corpus real. Al construir el grafo, cada nodo se queda con sus vecinos más cercanos y se poda el resto: las conexiones **hacia** los nodos reales, más lejanos, se sacrifican a favor de sintéticos casi idénticos. Los nodos reales quedan sin aristas de entrada y la búsqueda no llega a ellos. Es un fenómeno conocido de HNSW (nodos inalcanzables), agravado por una distribución de datos que no se parece a la real.
+
+**La lección de operación:** un índice puede ser rápido y **perder los mejores resultados sin ningún aviso**. Por eso el recall se mide sobre **consultas y datos reales**, contra búsqueda exacta, y no solo la latencia; y por eso un corpus sintético para pruebas de carga tiene que parecerse en distribución al real. Para seguir midiendo `ef_search` con sentido haría falta un corpus sintético más variado (o un corpus real grande). Las mediciones de este tipo quedaron empaquetadas en **pgvector-health**, una herramienta aparte y reutilizable (proyecto propio, sin dependencias con el estimador): CLI e interfaz web local que miden el inventario de índices, si el planificador usa el índice, los nodos inalcanzables y el recall con barrido de `ef_search`, con recomendaciones. Sobre esta base, con la muestra de los 60 chunks reales, confirma el hallazgo: 39 inalcanzables y recall@5 de 0,43 a 0,68 con `ef_search` de 10 a 400 (una muestra al azar, casi toda sintética, da 0,99).
+
+Al terminar el vivo, los sintéticos se borran (`DELETE FROM documents WHERE document_type = 'synthetic_test';`) y se reconstruye el índice.
+
+### Vivo · bloque 4: índice `halfvec` (la mitad de espacio, los mismos resultados)
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/03_create_halfvec.sql
+uv run python -m scripts.compare_indexes_s08
+```
+
+`halfvec` guarda cada componente en **16 bits** (media precisión) en lugar de 32. La columna `embedding` no cambia: sigue en `vector(1536)` con precisión completa, y solo el **índice** se construye sobre la expresión casteada, `USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)`. Dos detalles: el doble paréntesis (es un índice de **expresión**) y la operator class de `halfvec`. La consecuencia: solo lo usan consultas que ordenen por **la misma expresión**; `ORDER BY embedding <=> ...` sin cast sigue yendo al índice `vector`.
+
+| | Tamaño | Construcción | Resultados (5 consultas, top-5) | Latencia |
+|---|--:|--:|---|--:|
+| `chunks_embedding_idx` (vector) | 235 MB | 29 s | referencia | 3,6-5,3 ms |
+| `chunks_embedding_halfvec_idx` | **117 MB** | 22 s | **25 de 25 iguales** (solo cambia el orden entre empates) | 2,2-5,2 ms |
+
+La mitad de espacio con los mismos resultados: con embeddings normalizados como los de OpenAI, la media precisión no cambia el ranking. Y con la misma RAM entra en caché un índice del doble de vectores. `compare_indexes_s08.py` elige cada índice sin borrar nada (por la expresión de la consulta) y verifica con `EXPLAIN` que cada plan usa el esperado. Ojo: todos los top-5 son sintéticos, por el problema de nodos inalcanzables del bloque 3.
+
+**Aplicado a la búsqueda con dos parámetros nuevos** (en el curso, «applied halfvec to search» cambia el código; acá es configurable):
+
+- **`RAG_SEARCH_PRECISION`** (`vector` por defecto, o `halfvec`): con `halfvec`, `ChunkStore.search` ordena por `embedding::halfvec(1536)` y usa el índice halfvec. Si ese índice no existe, la búsqueda igual funciona (sequential scan).
+- **`HNSW_EF_SEARCH`** (vacío por defecto = el default de pgvector, 40): se fija en **cada conexión** de la app (`server_settings` de asyncpg, en `app/foundation/persistence/database.py`). Antes no había forma de cambiarlo sin tocar código.
+
+### Vivo · bloque 5: monitoreo y mantenimiento
+
+Un índice no se crea y se olvida: hay que **ver** si se usa y **mantenerlo** a medida que el corpus cambia.
+
+```bash
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/04_monitoring_queries.sql
+uv run python -m scripts.insert_synthetic_chunks_s08 100 --seed 85   # simula que el corpus crece
+docker compose exec -T postgres psql -U estimator -d estimator < scripts/sql_s08/05_maintenance_cycle.sql
+```
+
+**Monitoreo** (`04_monitoring_queries.sql`). La consulta de referencia, para correr cada vez que algo esté «inexplicablemente lento»:
+
+```sql
+SELECT indexrelname AS index_name, idx_scan AS scans, last_idx_scan AS last_used,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE relname = 'chunks'
+ORDER BY idx_scan DESC;
+```
+
+| Índice | Scans | Tamaño | Lectura |
+|---|--:|--:|---|
+| `chunks_pkey` | 5.513 | 680 kB | |
+| `chunks_embedding_idx` (HNSW `vector`) | 5.279 | 235 MB | Se usa: el operador `<=>` coincide con `vector_cosine_ops` |
+| `ix_chunks_chunk_type` | 97 | 216 kB | |
+| `chunks_embedding_halfvec_idx` (HNSW `halfvec`) | 16 | 117 MB | Solo lo usan las consultas con `RAG_SEARCH_PRECISION=halfvec` |
+| `ix_chunks_document_id` | 0 | 216 kB | Sin uso todavía (lo usaría un filtro o un `JOIN` por documento) |
+| `ix_chunks_metadata_gin` | 0 | 3,4 MB | Sin uso todavía: lo van a usar los filtros de metadata de la sesión 9 (`metadata @> ...`) |
+
+`scans = 0` en un índice **vectorial** después de servir búsquedas es la señal del antipatrón del bloque 2 (operador desalineado) o de `random_page_cost` alto con los vectores en TOAST. Por eso el script también muestra la operator class de cada índice vectorial. Agregué dos consultas propias:
+- **Índices inválidos:** un `CREATE INDEX` o `REINDEX ... CONCURRENTLY` que se corta a la mitad deja un índice `INVALID`. Ocupa espacio y se actualiza en cada escritura, pero el planificador no lo usa. Resultado: ninguno.
+- **Tabla contra TOAST:** 11 MB de tabla, 238 MB de TOAST (los vectores) y **357 MB de índices**. Los índices ya ocupan más que los datos.
+
+**Mantenimiento** (`05_maintenance_cycle.sql`), después de insertar 100 chunks sintéticos (17 s, USD 0,0001):
+
+| Paso | Qué hace | Cuándo | Medido |
+|---|---|---|--:|
+| `ANALYZE chunks` | Recalcula las estadísticas del planificador (filas, distribución de valores). No bloquea | Después de cada carga grande, siempre | 8 s |
+| `VACUUM (VERBOSE, ANALYZE) chunks` | Además, recupera el espacio de las filas muertas que dejan `UPDATE` y `DELETE`. Acá no había nada que recuperar (casi todo son `INSERT`): lo importante es el hábito | Autovacuum bien configurado (o semanal) | 1,6 s |
+| `REINDEX INDEX CONCURRENTLY chunks_embedding_halfvec_idx` | Reconstruye el grafo HNSW sin bloquear búsquedas: crea un índice nuevo en paralelo y lo intercambia de forma atómica. Ocupa el doble de espacio mientras dura | Mensual, o cuando se degradan el recall o la latencia | 20,5 s |
+
+Lo que se observó:
+- **`ANALYZE` no fue instantáneo (8 s):** la muestra de estadísticas es de 30.000 filas (toda la tabla) y para cada una lee el vector del TOAST. El `ANALYZE` dentro del `VACUUM`, con todo ya en caché, tardó una fracción de eso.
+- **`last_analyze` cambió** y `n_live_tup` pasó de 30.060 a 30.160.
+- **`REINDEX CONCURRENTLY` conserva las estadísticas de uso** (Postgres 16): `idx_scan` siguió en 16. El índice quedó válido y del mismo tamaño (118 MB).
+
+**Por qué HNSW necesita `REINDEX`:** cada `INSERT` agrega un nodo al grafo existente, pero no lo reconstruye. Cada `DELETE` deja huecos que `VACUUM` repara. Con muchos cambios el grafo se degrada: peor recall y más latencia. Reconstruirlo lo deja como recién creado. Ojo: no arregla los nodos inalcanzables del bloque 3, porque esos salen de la **distribución** de los datos, no del desgaste.
+
+### Dónde se aplica cada parámetro (llevar a la solución lo probado)
+
+Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en estos lugares del estimador:
+
+| Parámetro | Qué es | Dónde vive | Cómo se cambia |
+|---|---|---|---|
+| **`ef_search`** | Candidatos que explora HNSW por búsqueda (recall contra latencia) | `.env` → `HNSW_EF_SEARCH`; se aplica en `server_settings()` de [`app/foundation/persistence/database.py`](app/foundation/persistence/database.py) | `HNSW_EF_SEARCH=80` y reiniciar la app. Sin reiniciar, para probar: `SET hnsw.ef_search = 80;` en psql |
+| **Precisión del índice** (`vector` o `halfvec`) | Qué índice usa la búsqueda | `.env` → `RAG_SEARCH_PRECISION`; la expresión está en `distance_expression()` de [`app/generation/rag/store/repository.py`](app/generation/rag/store/repository.py) | `RAG_SEARCH_PRECISION=halfvec` (con el índice de `scripts/sql_s08/03_create_halfvec.sql` creado) |
+| **Métrica** (coseno, L2, producto interno) | Operador de la consulta | `distance_expression()` en [`repository.py`](app/generation/rag/store/repository.py) (`cosine_distance`) **y** la operator class del índice en `scripts/sql_s08/01_create_hnsw.sql` / `03_create_halfvec.sql` | En los **dos** lugares a la vez: `cosine_distance` ↔ `vector_cosine_ops`, `l2_distance` ↔ `vector_l2_ops`, `max_inner_product` ↔ `vector_ip_ops`. Si no coinciden, el índice se ignora sin aviso |
+| **`m` y `ef_construction`** | Conexiones por nodo y candidatos al construir el grafo | La línea `WITH (m = 16, ef_construction = 128)` de `scripts/sql_s08/01_create_hnsw.sql` y `03_create_halfvec.sql` | Editar el `WITH (...)` y reconstruir: `DROP INDEX ...` + el `CREATE INDEX` (o `REINDEX` para el mismo valor) |
+| **k** | Cuántos chunks devuelve la búsqueda | Default de `k` en `SearchRequest` de [`app/generation/rag/schemas.py`](app/generation/rag/schemas.py) (5, entre 1 y 50); `TOP_K` en `scripts/query_examples.py` | Lo manda quien llama en `POST /api/v1/search` (`{"k": 5}`); el default se cambia en el schema |
+| **Segmento a evaluar** (el `--where` de la herramienta) | El grupo de chunks | Columna `chunk_type` de `ChunkRow` en [`app/generation/rag/store/models.py`](app/generation/rag/store/models.py); los reales son `budget_component` (`BUDGET_COMPONENT` en `repository.py`) y los sintéticos `synthetic` | En la herramienta: `--where "chunk_type = 'budget_component'"`. Para filtrar en la búsqueda, un `WHERE chunk_type = ...` en `ChunkStore.search` (es un tema del vivo que el ejercicio pedía no adelantar) |
+| **Dimensión del vector** | 1536 (`text-embedding-3-small`) | `EMBEDDING_DIMENSION` en `models.py`, la migración `alembic/versions/0001_initial_schema.py` y el `halfvec(1536)` de los SQL | No se cambia en caliente: implica una migración nueva y **re-embeber todo el corpus** |
+| **`random_page_cost`** | Cuánto cree Postgres que cuesta leer «al azar» (decide si usa el índice) | `-c random_page_cost=1.1` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres` (recrea el contenedor; los datos quedan en el volumen). Para probar sin reiniciar: `SET random_page_cost = 1.1;` |
+| **Memoria de Postgres** (`shared_buffers`, `effective_cache_size`, `work_mem`, `maintenance_work_mem`, workers paralelos, `shm_size`) | Caché, memoria por operación y por build de índice | Bloque `command:` y `shm_size` del servicio `postgres` en [`docker-compose.yml`](docker-compose.yml) | Editar y `docker compose up -d postgres`. En producción se dimensionan según la RAM del servidor |
+| **Mantenimiento** (`ANALYZE`, `VACUUM`, `REINDEX`) | Estadísticas del planificador, espacio de filas muertas y salud del grafo HNSW | Automático: autovacuum (parámetros `autovacuum_*`, agregables como flags `-c` en el `command:` de [`docker-compose.yml`](docker-compose.yml)). A mano: [`scripts/sql_s08/05_maintenance_cycle.sql`](scripts/sql_s08/05_maintenance_cycle.sql) | `ANALYZE` después de cada carga grande; `REINDEX INDEX CONCURRENTLY` mensual o ante degradación medida con [`04_monitoring_queries.sql`](scripts/sql_s08/04_monitoring_queries.sql) y la herramienta |
+
+**Regla práctica para llevar un valor probado:** primero probalo en una sesión (`SET ...` en psql o con la herramienta), medí antes y después con la misma muestra (misma semilla), y recién entonces llevalo al `.env`, a los SQL del índice o al `docker-compose.yml`. Los cambios de índice (`m`, `ef_construction`, precisión, métrica) implican reconstruirlo; los de `ef_search` y `random_page_cost`, no.
 
 ## Estructura
 
@@ -888,6 +1152,9 @@ Las API keys se leen siempre desde `.env`. Nunca están escritas en el código, 
 | `BOSS_MAX_ITERATIONS` | Rondas máximas del ACB (cada una = actor + crítico) | `3` |
 | `MODERATION_ENABLED` | Capa de moderación del guardrail de entrada (necesita `OPENAI_API_KEY`) | `true` |
 | `MODERATION_MODEL` | Modelo de moderación de OpenAI | `omni-moderation-latest` |
+| `HNSW_EF_SEARCH` | Candidatos por búsqueda HNSW, fijado en cada conexión (vacío = default de pgvector, 40) | vacío |
+| `RAG_SEARCH_PRECISION` | Índice que usa la búsqueda: `vector` o `halfvec` | `vector` |
+| `DATABASE_URL` | Postgres + pgvector de la Sesión 8 | `postgresql+asyncpg://estimator:estimator@localhost:5432/estimator` |
 | `CATALOG_PATH` | Catálogo de fuentes de la ingesta | `data/catalog/catalog.yaml` |
 | `INGESTION_DATA_ROOT` | Raíz de los datos que resuelve el loader | `data/seed` |
 | `PRESIDIO_SPACY_MODEL` | Modelo de spaCy que usa Presidio (en español) | `es_core_news_md` |
