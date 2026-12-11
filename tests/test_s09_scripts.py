@@ -35,3 +35,18 @@ def test_score_of_an_empty_ranking_is_the_worst_case():
 
 def test_every_example_transcript_has_an_expected_sector():
     assert set(EXPECTED_SECTOR.values()) == {"finance", "ecommerce", "healthcare"}
+
+
+def test_separating_thresholds_need_evidence_for_positives_and_none_for_negatives():
+    from scripts.calibrate_threshold_s09 import Probe, separating_thresholds
+
+    def probe(kind, *distances):
+        return Probe("q", kind, None, list(distances), [None] * len(distances))
+
+    probes = [
+        probe("positiva", 0.30, 0.45),
+        probe("positiva", 0.46, 0.50),
+        probe("negativa", 0.68, 0.70),
+    ]
+
+    assert separating_thresholds(probes, grid=(0.40, 0.50, 0.60, 0.70)) == [0.50, 0.60]

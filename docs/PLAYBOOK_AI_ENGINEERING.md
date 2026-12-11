@@ -260,7 +260,7 @@ Para medir todo esto en cualquier proyecto con pgvector existe la herramienta [p
 
 **Pasos**
 1. K moderado y estable como techo (no subir K para tapar mala calidad).
-2. **Umbral de distancia**, elegido mirando la distribución de distancias de consultas reales (K=50 sin umbral, el valle entre relevantes y ruido).
+2. **Umbral de distancia**, elegido mirando la distribución de distancias de consultas reales (K=50 sin umbral, el valle entre relevantes y ruido). Calibrarlo con dos grupos: consultas **positivas** (las que el corpus puede responder, ya reformuladas como en producción) y **negativas** (fuera de dominio y software sin antecedentes). El umbral bueno da evidencia a todas las positivas y a ninguna negativa. El perfil chunk contra chunk no sirve para esto: las consultas reales caen en otra zona de distancias.
 3. **Soft-fail:** si nada pasa el umbral, la respuesta vacía lleva `low_confidence: true` y no se llama al generador.
 4. Filtros estructurales de metadata (sector, año, tipo de chunk) opcionales, mapeados desde la salida del reformulador de consultas. Elegir entre pre-filtering, post-filtering o in-query según la selectividad.
 5. Medir la sensibilidad: chunks devueltos, % de `low_confidence`, precisión («% del sector correcto»), diversidad y latencia para una grilla de K × umbral.
@@ -278,7 +278,7 @@ Para medir todo esto en cualquier proyecto con pgvector existe la herramienta [p
 - [ ] Los filtros son opcionales y están testeados.
 - [ ] La latencia del retriever es estable en el peor caso (consultas sin resultados).
 
-**En el estimador:** pendiente de implementar en el retriever. Ya medido con pgvector-health (`topk` y `retriever`): con el umbral en el `WHERE`, la búsqueda tardaba 300-680 ms en vez de 2-5 ms.
+**En el estimador:** `SemanticRetriever.retrieve` + `POST /api/v1/retrieval/search`. Filtros de sector (por `@>` sobre JSONB, que usa el GIN), `chunk_type` y año en el `WHERE`; top-K por el índice; el umbral, después del `LIMIT` (con el umbral en el `WHERE`, pgvector-health midió 300-680 ms en vez de 2-5 ms). `RAG_TOP_K=10` y `RAG_DISTANCE_THRESHOLD=0.6`, calibrado con `scripts/calibrate_threshold_s09.py`: positivas con su peor mejor distancia en 0.456, negativas desde 0.682, y umbrales que separan entre 0.50 y 0.65. Soft-fail con `low_confidence`, `discarded_by_threshold` y `nearest_distance` (dice por cuánto no llegó).
 
 ---
 
@@ -314,7 +314,7 @@ Cada paso depende del anterior. No tiene sentido elegir un umbral si el índice 
 | Parámetro (valor de partida) | Qué controla | Cómo elegirlo o medirlo | Señal de mal ajuste | Dónde suele vivir |
 |---|---|---|---|---|
 | **top_k** (10) | Techo de chunks por búsqueda: costo del prompt y ruido | Grilla K × umbral (`retriever`): mirar chunks devueltos, precisión y diversidad | K alto «por las dudas»; se sube K para tapar mala calidad; diversidad ~1 (resultados clónicos) | `LIMIT` del repositorio y default del endpoint de búsqueda |
-| **Umbral de distancia** (coseno 0,5-0,7 con consultas reales de OpenAI; valle típico ~0,6-0,65) | Qué chunk merece entrar al contexto | K=50 sin umbral sobre 20-30 consultas reales, histograma, umbral en el valle (`topk` sin `--threshold`) | No hay umbral; o un número sin medición que lo respalde; o un `low_confidence` altísimo | Configuración del retriever (variable de entorno) |
+| **Umbral de distancia** (coseno 0,5-0,7 con consultas reales de OpenAI; valle típico ~0,6-0,65) | Qué chunk merece entrar al contexto | K=50 sin umbral sobre 20-30 consultas reales, histograma, umbral en el valle (`topk` sin `--threshold`). Validarlo con consultas negativas: ninguna debe pasar | No hay umbral; o un número sin medición que lo respalde; o un `low_confidence` altísimo | Configuración del retriever (variable de entorno) |
 | **Camino low_confidence** (lista vacía + `low_confidence: true`) | Qué pasa si nada pasa el umbral | Test de punta a punta con una consulta sin corpus parecido | Se llama al generador con contexto vacío o irrelevante | Orquestador: entre el retriever y el generador |
 | **Filtros de metadata** (opcionales, `(:filtro IS NULL OR ...)`) | Restringir candidatos por sector, año, tipo de chunk | Selectividad del filtro: muy selectivo → pre-filtering; poco selectivo → post-filtering | Chunks de otro sector o tipo mezclados en la respuesta; filtros obligatorios que rompen la búsqueda si faltan | SQL del repositorio + campos del reformulador de consultas |
 | **wide_k** (post-filtering: top_k × 3) | Cuántos candidatos traer antes de filtrar | Contar cuántos sobreviven al filtro; si quedan menos de top_k, subirlo | Post-filtering con un filtro muy selectivo: se pierden resultados sin aviso | SQL del repositorio |
@@ -354,7 +354,8 @@ Para dejar registrados los valores elegidos, cada uno con la medición que lo re
 # Retrieval (sesión 9)
 RAG_TOP_K=10                    # grilla K × umbral del <fecha>: <chunks devueltos, precisión>
 RAG_DISTANCE_THRESHOLD=0.6      # valle de la distribución, <N> consultas reales del <fecha>
-RAG_LOW_CONFIDENCE=soft_fail    # lista vacía + low_confidence: true, sin llamar al generador
+# Sin variable: el soft-fail es la política (lista vacía + low_confidence: true,
+# sin llamar al generador). Lo que se configura es dónde corta el umbral.
 
 # Búsqueda ANN (sesión 8)
 HNSW_EF_SEARCH=40               # sweep del <fecha>: recall <x> a <y> ms
@@ -364,7 +365,7 @@ RAG_SEARCH_PRECISION=vector     # o halfvec: overlap <x>/<y>, <z> MB contra <w> 
 #   m = 16, ef_construction = 128, vector_cosine_ops
 ```
 
-En el estimador, `HNSW_EF_SEARCH` y `RAG_SEARCH_PRECISION` ya existen (sesión 8). `RAG_TOP_K`, `RAG_DISTANCE_THRESHOLD` y el camino `low_confidence` llegan con la sesión 9.
+En el estimador, `HNSW_EF_SEARCH` y `RAG_SEARCH_PRECISION` existen desde la sesión 8; `RAG_TOP_K` y `RAG_DISTANCE_THRESHOLD`, desde la sesión 9, junto con el camino `low_confidence`.
 
 ---
 

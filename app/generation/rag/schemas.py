@@ -182,3 +182,87 @@ class EstimationQuery(BaseModel):
         default_factory=list,
         description="Non-negotiable requirements: deadlines, budget, mandatory integrations.",
     )
+
+
+# --- Sesión 9: retrieval con umbral, filtros y soft-fail -----------------------
+
+
+class RetrievalFilters(BaseModel):
+    """Filtros estructurales sobre la metadata: acotan el espacio ANTES del ranking.
+
+    `None` (o lista vacía) en un eje = no filtrar por ese eje.
+    """
+
+    sectors: list[Sector] | None = None
+    chunk_types: list[str] | None = Field(
+        default=None, description="Ej. ['historical_task'] para buscar solo tareas."
+    )
+    year_min: int | None = Field(default=None, ge=2000, le=2100)
+    year_max: int | None = Field(default=None, ge=2000, le=2100)
+
+    @classmethod
+    def from_query(
+        cls, query: EstimationQuery, chunk_types: list[str] | None = None
+    ) -> "RetrievalFilters":
+        """Los filtros que se derivan del brief: hoy, el sector si se pudo extraer."""
+        return cls(
+            sectors=[query.sector] if query.sector else None, chunk_types=chunk_types
+        )
+
+
+class RetrievalRequest(BaseModel):
+    """Body de POST /api/v1/retrieval/search.
+
+    `top_k` y `distance_threshold` en null usan RAG_TOP_K y
+    RAG_DISTANCE_THRESHOLD del .env (los valores calibrados).
+    """
+
+    query: str = Field(min_length=3, max_length=2000, description="Texto a buscar.")
+    top_k: int | None = Field(default=None, ge=1, le=50)
+    distance_threshold: float | None = Field(
+        default=None, gt=0.0, le=2.0, description="Distancia coseno máxima (estricta)."
+    )
+    filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
+
+
+class RetrievedChunk(BaseModel):
+    """Un chunk que pasó filtros y umbral. `id` es el que se cita como fuente."""
+
+    id: int
+    document_id: int
+    chunk_type: str
+    content: str
+    distance: float = Field(description="Distancia coseno: más chica = más parecido.")
+    budget_id: str | None = None
+    sector: str | None = None
+    year: int | None = None
+    module: str | None = None
+    estimated_hours: int | None = None
+    metadata: dict
+
+
+class RetrievalResult(BaseModel):
+    """Salida de la etapa de retrieval.
+
+    Soft-fail: si nada pasa el umbral, `chunks` viene vacío y `low_confidence`
+    en true. Es un resultado válido (200), no un error: quien llama decide no
+    generar en lugar de fundamentar sobre basura.
+    """
+
+    chunks: list[RetrievedChunk]
+    low_confidence: bool
+    top_k: int
+    distance_threshold: float
+    filters: RetrievalFilters
+    candidates_evaluated: int = Field(
+        ge=0, description="Chunks que cumplen los filtros, antes del ranking."
+    )
+    discarded_by_threshold: int = Field(
+        ge=0, description="Del top-k, cuántos quedaron afuera por el umbral."
+    )
+    nearest_distance: float | None = Field(
+        default=None,
+        description="Distancia del más cercano aunque no pase el umbral: "
+        "con low_confidence, dice por cuánto no llegó.",
+    )
+    search_time_ms: int = Field(ge=0)

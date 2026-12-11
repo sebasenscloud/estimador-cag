@@ -14,3 +14,7 @@ class RagError(Exception):
 
 class ReformulationError(RagError):
     """Falló la comprensión de la consulta, incluso con el fallback de reescritura."""
+
+
+class RetrievalError(RagError):
+    """No se pudo consultar el vector store (base caída, conexión, embedding)."""

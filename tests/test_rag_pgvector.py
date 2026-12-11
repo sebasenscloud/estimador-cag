@@ -304,3 +304,140 @@ def test_search_without_openai_key_is_503(monkeypatch):
     monkeypatch.setattr(settings, "openai_api_key", None)
 
     assert client.post("/api/v1/search", json={"query": "x"}).status_code == 503
+
+
+# --- Sesión 9: POST /api/v1/retrieval/search (filtros + umbral + soft-fail) ---
+
+
+def ingest_mixed_sectors(factory):
+    """finance (0), ecommerce (4) y healthcare (8): 4 componentes cada uno."""
+    use_service(factory, TopicEmbeddings())
+    for i in (0, 4, 8):
+        client.post(
+            "/api/v1/embeddings/ingest", json=body(i, f"data/budgets/mixed-{i}.json")
+        )
+
+
+def retrieval(payload):
+    return client.post("/api/v1/retrieval/search", json=payload)
+
+
+def test_retrieval_threshold_keeps_only_close_chunks(sessionmaker):
+    ingest_mixed_sectors(sessionmaker)
+    use_retriever(sessionmaker)
+
+    data = retrieval(
+        {"query": "payment checkout", "top_k": 12, "distance_threshold": 0.5}
+    ).json()
+
+    assert data["chunks"], "hay chunks de pagos"
+    assert all(chunk["distance"] < 0.5 for chunk in data["chunks"])
+    assert all("payment" in chunk["content"].lower() for chunk in data["chunks"])
+    assert data["discarded_by_threshold"] == 12 - len(data["chunks"])
+    assert data["nearest_distance"] == data["chunks"][0]["distance"]
+    assert data["low_confidence"] is False
+    assert data["candidates_evaluated"] == 12
+
+
+def test_retrieval_sector_filter_narrows_the_space(sessionmaker):
+    ingest_mixed_sectors(sessionmaker)
+    use_retriever(sessionmaker)
+
+    data = retrieval(
+        {
+            "query": "payment",
+            "distance_threshold": 2.0,
+            "filters": {"sectors": ["ecommerce"]},
+        }
+    ).json()
+
+    assert data["candidates_evaluated"] == 4
+    assert {chunk["sector"] for chunk in data["chunks"]} == {"ecommerce"}
+    assert {chunk["budget_id"] for chunk in data["chunks"]} == {"BUD-2024-005"}
+
+
+def test_retrieval_chunk_type_and_year_filters(sessionmaker):
+    ingest_mixed_sectors(sessionmaker)
+    client.post(
+        "/api/v1/embeddings/ingest",
+        json={**body(1, "data/tasks/t-1.json"), "chunk_type": "historical_task"},
+    )
+    use_retriever(sessionmaker)
+
+    tasks = retrieval(
+        {
+            "query": "anything",
+            "distance_threshold": 2.0,
+            "filters": {"chunk_types": ["historical_task"]},
+        }
+    ).json()
+    future = retrieval(
+        {"query": "anything", "distance_threshold": 2.0, "filters": {"year_min": 2025}}
+    ).json()
+
+    assert {chunk["chunk_type"] for chunk in tasks["chunks"]} == {"historical_task"}
+    assert tasks["candidates_evaluated"] == len(RAW[1]["components"])
+    assert future["candidates_evaluated"] == 0  # el corpus de prueba es de 2024
+
+
+def test_retrieval_soft_fails_when_nothing_crosses_the_threshold(sessionmaker):
+    """Ecommerce no habla de auth: el top-k existe, pero ninguno es relevante."""
+    ingest_mixed_sectors(sessionmaker)
+    use_retriever(sessionmaker)
+
+    response = retrieval(
+        {
+            "query": "OAuth authentication",
+            "distance_threshold": 0.5,
+            "filters": {"sectors": ["ecommerce"]},
+        }
+    )
+
+    data = response.json()
+    assert response.status_code == 200  # soft-fail: no es un error
+    assert data["chunks"] == []
+    assert data["low_confidence"] is True
+    assert data["discarded_by_threshold"] == 4
+    assert data["nearest_distance"] > 0.5  # dice por cuánto no llegó
+
+
+def test_retrieval_on_a_sector_without_data_is_low_confidence(sessionmaker):
+    ingest_mixed_sectors(sessionmaker)
+    use_retriever(sessionmaker)
+
+    data = retrieval({"query": "x y z", "filters": {"sectors": ["industrial"]}}).json()
+
+    assert (data["candidates_evaluated"], data["low_confidence"]) == (0, True)
+    assert data["nearest_distance"] is None
+
+
+def test_retrieval_uses_the_configured_defaults(sessionmaker, monkeypatch):
+    monkeypatch.setattr(settings, "rag_top_k", 3)
+    monkeypatch.setattr(settings, "rag_distance_threshold", 0.42)
+    use_retriever(sessionmaker)
+
+    data = retrieval({"query": "payment"}).json()
+
+    assert (data["top_k"], data["distance_threshold"]) == (3, 0.42)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"query": "payment", "top_k": 0},
+        {"query": "payment", "top_k": 51},
+        {"query": "payment", "distance_threshold": 0},
+        {"query": "payment", "filters": {"sectors": ["retail"]}},
+        {"query": "x" * 2001},
+    ],
+)
+def test_retrieval_validates_the_request(payload):
+    use_retriever(None)
+
+    assert retrieval(payload).status_code == 422
+
+
+def test_retrieval_without_openai_key_is_503(monkeypatch):
+    monkeypatch.setattr(settings, "openai_api_key", None)
+
+    assert retrieval({"query": "payment"}).status_code == 503

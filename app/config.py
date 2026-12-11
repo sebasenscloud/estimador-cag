@@ -87,6 +87,12 @@ class Settings(BaseSettings):
     # Sesión 9 · reformulador: modelo que convierte la transcripción en el brief
     # (vacío = LLM_MODEL). Conviene uno barato y rápido: es una extracción.
     reformulation_model: str | None = None
+    # Sesión 9 · retriever. Cuántos chunks pide (top-k) y distancia coseno máxima
+    # para considerarlos relevantes (estricta: pasa si distance < umbral). Si
+    # nada pasa el umbral: lista vacía + low_confidence (soft-fail). Valores
+    # calibrados con scripts/calibrate_threshold_s09.py (ver README).
+    rag_top_k: int = 10
+    rag_distance_threshold: float = 0.6
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 

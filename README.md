@@ -1168,6 +1168,62 @@ Lectura:
 - **Iteración del prompt (v1).** En la primera corrida el brief traía «Tech stack: email notifications» (una feature, no una tecnología) y como restricción «Estimation due within one week» (logística de la reunión). Ajustamos las reglas de `technologies`, `constraints` y de qué hacer con las features dudosas (se incluyen como escenarios; solo se excluyen las descartadas). Las distancias variaron ±0.02 entre corridas: el LLM no es determinístico, así que una diferencia de ese tamaño no es una mejora.
 - **Fallback:** 0 de 6 llamadas. El curso marca más de un 5% como señal de un problema con el prompt o el schema.
 
+### Vivo · paso 3: retriever con umbral, filtros y soft-fail
+
+`/api/v1/search` (Sesión 8) devuelve siempre los k más parecidos, aunque ninguno sirva. El retriever de la Sesión 9 separa **lo parecido de lo relevante**:
+
+```
+consulta ──► embedding ──► WHERE filtros ──► ORDER BY distancia LIMIT k ──► distancia < umbral ──► chunks
+                           (sector, tipo,     (índice HNSW)                   (en Python,          │
+                            año)                                              después del LIMIT)   └─ ninguno → [] + low_confidence
+```
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/retrieval/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Online store. Features: card payment checkout, loyalty points.",
+       "filters": {"sectors": ["ecommerce"], "chunk_types": ["historical_task"]}}' | jq
+```
+
+| Pieza | Dónde | Decisión |
+|---|---|---|
+| `RetrievalFilters` | [`schemas.py`](app/generation/rag/schemas.py) | `sectors`, `chunk_types`, `year_min`, `year_max`; todos opcionales. `from_query(brief)` arma el filtro de sector a partir del reformulador |
+| `ChunkStore.search_filtered` | [`repository.py`](app/generation/rag/store/repository.py) | Filtros en el `WHERE`: el sector con `metadata @> {...}`, que puede usar el índice GIN (un `->>` no lo usa). **El umbral no va en el SQL** |
+| `SemanticRetriever.retrieve` | [`retriever.py`](app/generation/rag/retriever.py) | Umbral estricto (`<`) después del `LIMIT`. Si nada pasa: `chunks: []`, `low_confidence: true` y un 200 (soft-fail, no error). Fallas de base o de embeddings → `RetrievalError` → 502 |
+| `POST /api/v1/retrieval/search` | [`app/api/retrieval.py`](app/api/retrieval.py) | `top_k` y `distance_threshold` opcionales; sin ellos usa `RAG_TOP_K` y `RAG_DISTANCE_THRESHOLD`. Autenticación y rate limiting llegan en el paso de la capa de datos |
+
+**Por qué el umbral va después del `LIMIT`:** con los *iterative scans* de pgvector 1.0, un `WHERE distancia < umbral` que deja pasar menos de k filas hace que el índice siga buscando hasta 20.000 tuplas. Con pgvector-health medimos 300–2500 ms así, contra 2–13 ms con el umbral después del `LIMIT`. Los filtros de metadata sí van en el `WHERE`: para eso existen los iterative scans, para que el índice siga hasta juntar k filas que cumplan.
+
+**La respuesta explica el resultado:** `candidates_evaluated` (chunks que cumplen los filtros), `discarded_by_threshold` (cuántos del top-k cortó el umbral) y `nearest_distance` (el más cercano aunque no pase: con `low_confidence`, dice por cuánto no llegó).
+
+**Calibración del umbral** con [`scripts/calibrate_threshold_s09.py`](scripts/calibrate_threshold_s09.py):
+
+```bash
+uv run python -m scripts.calibrate_threshold_s09
+```
+
+- **Positivas:** los briefs de las tres transcripciones, filtrados por su sector como en el pipeline.
+- **Negativas:** lo que el corpus no puede respaldar.
+
+| Consulta | Tipo | Mejor distancia | 10.ª |
+|---|---|---|---|
+| 01 clara (finance) | positiva | 0.155 | 0.355 |
+| 02 ambigua (ecommerce) | positiva | **0.456** | 0.500 |
+| 03 difícil (healthcare) | positiva | 0.260 | 0.334 |
+| Receta de paella | negativa | 0.833 | 0.853 |
+| Resultados de fútbol | negativa | 0.810 | 0.830 |
+| Motor de física para un videojuego | negativa | **0.682** | 0.727 |
+
+Separan positivas de negativas los umbrales **0.50, 0.55, 0.60 y 0.65**. Quedó **0.6**: es el valor del curso, ahora respaldado por nuestras mediciones, con margen de 0.14 sobre la peor positiva y de 0.08 bajo la negativa más cercana.
+
+Lecturas:
+
+- **El umbral no ordena, decide si hay evidencia.** Con 0.6, las positivas pasan sus 10 chunks: el top-k define *cuánta* evidencia llega y el umbral define *si hay* evidencia. Por debajo de 0.50 la reunión ambigua se queda sin nada: es la consulta más débil y la que fija el piso.
+- **La negativa peligrosa es la cercana:** el videojuego es software, así que queda a 0.68, mucho más cerca que la paella (0.83). Un umbral de 0.70 ya le daría 2 chunks como «evidencia».
+- **El perfil chunk contra chunk de la Sesión 8 no sirve para esto.** Su valle estaba en ~0.19 porque compara chunks entre sí; una consulta reformulada cae en otra zona (0.15–0.50). El umbral se calibra con consultas como las de producción.
+- Con 297 chunks, el filtro de sector casi no cambia el resultado (el corpus ya separa bien por sector). Está para cuando el corpus crezca y los sectores se mezclen.
+- **Ojo con filtrar solo tareas** (`chunk_types: ["historical_task"]`): en una prueba con una consulta corta de la reunión ambigua, las 5 tareas devueltas quedaron entre 0.524 y 0.582, cerca del 0.6. Las tareas son textos breves y de plantilla, así que quedan más lejos que los componentes de la Sesión 8. Si el pipeline filtra por tipo de chunk, hay que volver a correr la calibración con ese filtro.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

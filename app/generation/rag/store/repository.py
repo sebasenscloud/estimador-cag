@@ -9,11 +9,11 @@ Portado de app/generation/rag/store/repository.py del curso.
 """
 
 from pgvector.sqlalchemy import HALFVEC
-from sqlalchemy import Row, cast, select
+from sqlalchemy import Integer, Row, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.generation.rag.schemas import EmbeddedChunk
+from app.generation.rag.schemas import EmbeddedChunk, RetrievalFilters
 from app.generation.rag.store.models import EMBEDDING_DIMENSION, ChunkRow, DocumentRow
 
 # El chunker estructural emite un chunk por componente del presupuesto.
@@ -124,3 +124,74 @@ class ChunkStore:
             .limit(k)
         )
         return list((await session.execute(statement)).all())
+
+    async def search_filtered(
+        self,
+        session: AsyncSession,
+        *,
+        query_vector: list[float],
+        top_k: int,
+        filters: RetrievalFilters,
+        precision: str | None = None,
+    ) -> tuple[list[Row], int]:
+        """Top-k por distancia coseno DENTRO de los filtros estructurales (Sesión 9).
+
+        Devuelve `(filas, candidatos)`: las k más cercanas que cumplen los
+        filtros, ordenadas, y cuántos chunks cumplen los filtros en total.
+
+        El umbral de distancia NO va acá, a propósito. Con los iterative scans
+        de pgvector 1.0 (`hnsw.iterative_scan = strict_order`), un
+        `WHERE distance < τ` que deja pasar menos de k filas hace que el índice
+        siga buscando hasta `hnsw.max_scan_tuples` (20.000): medido con
+        pgvector-health, 300–2500 ms contra 2–13 ms. Por eso el retriever
+        aplica el umbral DESPUÉS del LIMIT (mismo plan que
+        `SELECT * FROM (... LIMIT k) top WHERE distance < τ`).
+
+        Los filtros de metadata SÍ van en el WHERE: para eso existen los
+        iterative scans (que el índice siga hasta juntar k filas que cumplan).
+        - sector: `metadata @> '{"client_sector": ...}'`, que puede usar el
+          índice GIN `ix_chunks_metadata_gin` (un `->>` no lo usa).
+        - chunk_type: columna con índice B-tree.
+        - año: rango sobre `metadata->>'year'` (sin índice; pocas filas).
+        """
+        conditions = []
+        if filters.sectors:
+            conditions.append(
+                or_(
+                    *(
+                        ChunkRow.metadata_.contains({"client_sector": s})
+                        for s in filters.sectors
+                    )
+                )
+            )
+        if filters.chunk_types:
+            conditions.append(ChunkRow.chunk_type.in_(filters.chunk_types))
+        year = cast(ChunkRow.metadata_["year"].astext, Integer)
+        if filters.year_min is not None:
+            conditions.append(year >= filters.year_min)
+        if filters.year_max is not None:
+            conditions.append(year <= filters.year_max)
+
+        candidates = (
+            await session.execute(
+                select(func.count()).select_from(ChunkRow).where(*conditions)
+            )
+        ).scalar_one()
+
+        distance = distance_expression(
+            query_vector, precision or settings.rag_search_precision
+        )
+        statement = (
+            select(
+                ChunkRow.id,
+                ChunkRow.document_id,
+                ChunkRow.chunk_type,
+                ChunkRow.content,
+                ChunkRow.metadata_,
+                distance.label("distance"),
+            )
+            .where(*conditions)
+            .order_by(distance)
+            .limit(top_k)
+        )
+        return list((await session.execute(statement)).all()), int(candidates)
