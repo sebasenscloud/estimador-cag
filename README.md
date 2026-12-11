@@ -1271,6 +1271,20 @@ Dos ajustes salieron de probarlo con datos reales:
 
 Con el transcript 02 (Casa Castaño, Haiku): 8 módulos y 17 tareas, **9 fuentes citadas y ninguna inventada**, 6 supuestos explícitos (catálogo, emails y QA sin antecedente), en 28 s y US$ 0,02. Y el primer problema que el prompt no evita: **`total_engineer_days=67` mientras la suma de las tareas da 73**. Por eso el paso siguiente valida después de generar.
 
+### Vivo · paso 6: validar después de generar
+
+El prompt *pide* citar solo ids existentes, no dar números con «insufficient» y que el total sume las tareas. Pedirlo no lo garantiza. [`validation.py`](app/generation/rag/validation.py) lo verifica, y [`generate_grounded_estimate`](app/generation/rag/generator.py) aplica una política distinta según **quién puede arreglar cada falla**:
+
+| Falla | Quién la arregla | Política |
+|---|---|---|
+| **Cita a un id que no está en el contexto** | Solo el modelo sabe qué quiso citar | Un reintento con feedback que lista los ids inventados y los válidos. Si persisten, se quitan de la estimación y la confianza baja a `low`: nunca se devuelve una cita que apunta a nada |
+| **`insufficient` con números, o sin explicación** | No se puede adivinar qué sobra, si los números o el «insufficient» | Un reintento; si persiste, `MalformedEstimateError` |
+| **`total_engineer_days` ≠ suma de las tareas** | Es aritmética | La corrige el código, sin otra llamada. El total declarado queda en `declared_total` para medir cuánto se equivoca el modelo |
+
+Los ids válidos son los de `AssembledContext.sources`, es decir, lo que el modelo **vio**, no lo que se recuperó. Citar un chunk que quedó recortado también es inventar.
+
+Con datos reales: en dos corridas sobre el mismo transcript, el modelo declaró un total distinto de la suma de sus tareas (67 contra 73, y 38 contra 28). Las citas inventadas fueron cero. El número que importa: **la misma consulta dio 73 y 28 días en dos corridas**. La variabilidad entre corridas es grande, y medirla es trabajo de los evals (sesión siguiente); validar no la resuelve.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
