@@ -1285,6 +1285,43 @@ Los ids válidos son los de `AssembledContext.sources`, es decir, lo que el mode
 
 Con datos reales: en dos corridas sobre el mismo transcript, el modelo declaró un total distinto de la suma de sus tareas (67 contra 73, y 38 contra 28). Las citas inventadas fueron cero. El número que importa: **la misma consulta dio 73 y 28 días en dos corridas**. La variabilidad entre corridas es grande, y medirla es trabajo de los evals (sesión siguiente); validar no la resuelve.
 
+### Vivo · paso 7: el pipeline entero y sus etapas
+
+[`pipeline.py`](app/generation/rag/pipeline.py) encadena las etapas; cada una sigue en su módulo:
+
+```
+guardrail → reformulación → retrieval (filtros + umbral) ─┬→ soft-fail → «insufficient» (sin llamar al generador)
+                                                          └→ ensamblado → generación validada
+```
+
+| Endpoint | Qué hace |
+|---|---|
+| `POST /api/v1/estimate/from-transcript` | Transcripción (100 a 50.000 caracteres) → `{estimate, trace}` |
+| `POST /api/v1/estimate/stages/reformulate` | Etapa 1: brief estructurado + texto de búsqueda |
+| `POST /api/v1/retrieval/search` | Etapa 2 (paso 3) |
+| `POST /api/v1/estimate/stages/assemble` | Etapa 3: chunks → bloque de contexto (puro) |
+| `POST /api/v1/estimate/stages/generate` | Etapa 4: brief + chunks → estimación validada |
+
+- **La traza viaja con la respuesta.** Incluye el brief, qué recuperó el retrieval (candidatos, descartados por umbral, la distancia más cercana), qué ids entraron al contexto y cuáles se recortaron, cada llamada al LLM con su costo, los reintentos, el total declarado y los milisegundos por etapa. Sin ella, un «insufficient» no se puede diagnosticar: ¿falló el brief, el retrieval o la generación?
+- **Soft-fail barato.** Si nada pasa el umbral no se llama al generador: decir «no hay evidencia» cuesta una llamada (la reformulación), no dos.
+- **Las etapas son sin estado y reusan las mismas funciones**, sin lógica duplicada. `generate` recibe los chunks y no el texto del contexto: el servidor vuelve a ensamblar, así el contexto que ve el modelo y los ids contra los que valida las citas salen del mismo lugar. A diferencia del curso, `generate` aplica los mismos reintentos que el pipeline, para que una etapa y el pipeline den lo mismo.
+- **Guardrail de entrada** (el de la sesión 6) antes de gastar nada: una transcripción con datos personales responde 400.
+
+Prueba real contra el endpoint (Haiku en las dos llamadas):
+
+| Transcript | Sector | Más cercano | Resultado | Total (declarado) | Llamadas | Costo | Generación |
+|---|---|---|---|---|---|---|---|
+| 01 claro | finance | 0,150 | medium, 7 módulos | 83 d (91) | 2 | US$ 0,024 | 30 s |
+| 02 ambiguo | ecommerce | 0,465 | medium, 5 módulos | 30 d (31) | 2 | US$ 0,021 | 24 s |
+| 03 difícil | healthcare | 0,255 | medium, 7 módulos | 66 d (67) | 2 | US$ 0,024 | 30 s |
+| catering de boda | — | 0,753 | **insufficient**, sin números | — | **1** | US$ 0,002 | — |
+
+Lo que muestra:
+
+- En las cinco generaciones reales de los pasos 5 a 7, el total declarado **nunca** coincidió con la suma de las tareas. Corregirlo en código no era un caso borde.
+- No hubo ninguna cita inventada.
+- La generación es el 85% de la latencia. Para la UI eso pide streaming o un progreso por etapas.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

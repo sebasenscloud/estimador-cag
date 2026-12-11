@@ -10,9 +10,11 @@ inesperado falla fuerte en la validación en lugar de colarse en la metadata.
 Portado de app/generation/rag/schemas.py del curso (session_07_live).
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
+
+from app.foundation.llm.metrics import LLMCallMetrics
 
 Sector = Literal["finance", "ecommerce", "healthcare", "industrial"]
 Complexity = Literal["low", "medium", "high"]
@@ -341,3 +343,109 @@ class Estimate(BaseModel):
     @property
     def tasks_engineer_days(self) -> int:
         return sum(module.engineer_days for module in self.modules)
+
+
+# --- Sesión 9: pipeline y endpoints por etapa ----------------------------------
+
+Transcript = Annotated[str, Field(min_length=100, max_length=50_000)]
+
+
+class EstimateRequest(BaseModel):
+    """`POST /api/v1/estimate/from-transcript`: la transcripción cruda."""
+
+    transcript: Transcript
+
+
+class RetrievalTrace(BaseModel):
+    """Lo que hizo el retrieval, sin los chunks (esos van en `sources`)."""
+
+    filters: RetrievalFilters
+    candidates_evaluated: int
+    retrieved: int
+    discarded_by_threshold: int
+    nearest_distance: float | None
+    low_confidence: bool
+
+
+class ContextTrace(BaseModel):
+    """Qué entró al prompt: ids de las fuentes visibles y las recortadas."""
+
+    source_ids: list[int]
+    dropped_ids: list[int]
+    budgets: int
+    tokens: int
+
+
+class EstimateTrace(BaseModel):
+    """Por qué salió esta estimación: cada etapa con sus números.
+
+    Sin la traza, una estimación «insufficient» o un total raro no se puede
+    diagnosticar: ¿falló el brief, el retrieval, el recorte o la generación?
+    """
+
+    query: EstimationQuery
+    reformulation_strategy: str
+    search_text: str
+    retrieval: RetrievalTrace
+    context: ContextTrace | None = None
+    llm_calls: list[LLMCallMetrics]
+    cost_usd: float | None
+    citation_retry: bool = False
+    coherence_retry: bool = False
+    unrepaired_citations: list[int] = Field(default_factory=list)
+    declared_total: int | None = None
+    stages_ms: dict[str, int]
+
+
+class EstimateResponse(BaseModel):
+    estimate: Estimate
+    trace: EstimateTrace
+
+
+class ReformulateRequest(BaseModel):
+    transcript: Transcript
+
+
+class ReformulateResult(BaseModel):
+    query: EstimationQuery
+    strategy: str
+    search_text: str = Field(description="El texto que se embebe para el retrieval.")
+    llm_call: LLMCallMetrics
+
+
+class AssembleRequest(BaseModel):
+    """Los chunks del retrieval (`/api/v1/retrieval/search`) → bloque de contexto."""
+
+    chunks: list[RetrievedChunk] = Field(max_length=50)
+    max_tokens: int | None = Field(default=None, ge=256, le=64_000)
+
+
+class AssembleResult(BaseModel):
+    context: str
+    source_ids: list[int]
+    dropped_ids: list[int]
+    budgets: int
+    tokens: int
+
+
+class GenerateRequest(BaseModel):
+    """Brief + chunks → estimación validada.
+
+    Recibe los chunks, no el texto del contexto: el servidor vuelve a ensamblar
+    (es puro y barato), así el contexto que ve el modelo y los ids contra los
+    que se validan las citas salen siempre del mismo lugar.
+    """
+
+    query: EstimationQuery
+    chunks: list[RetrievedChunk] = Field(min_length=1, max_length=50)
+    max_tokens: int | None = Field(default=None, ge=256, le=64_000)
+
+
+class GenerateResult(BaseModel):
+    estimate: Estimate
+    context: ContextTrace
+    llm_calls: list[LLMCallMetrics]
+    citation_retry: bool
+    coherence_retry: bool
+    unrepaired_citations: list[int]
+    declared_total: int | None
