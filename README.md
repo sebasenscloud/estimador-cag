@@ -1068,6 +1068,31 @@ Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en
 
 **Regla práctica para llevar un valor probado:** primero probalo en una sesión (`SET ...` en psql o con la herramienta), medí antes y después con la misma muestra (misma semilla), y recién entonces llevalo al `.env`, a los SQL del índice o al `docker-compose.yml`. Los cambios de índice (`m`, `ef_construction`, precisión, métrica) implican reconstruirlo; los de `ef_search` y `random_page_cost`, no.
 
+## Sesión 9: RAG de punta a punta
+
+### Ejercicio previo: diagnóstico arquitectónico
+
+Antes de construir el flujo RAG, se pasó una transcripción real por el sistema tal como quedó en la Sesión 8 para ver dónde se rompe. El diagnóstico completo está en [arquitectura-actual.md](arquitectura-actual.md): diagrama actual, trace anotado, cinco fallos y la arquitectura propuesta.
+
+```bash
+uv run python -m scripts.trace_s09 examples/transcripts/02_ambiguous.txt
+```
+
+- [`scripts/trace_s09.py`](scripts/trace_s09.py): script de cliente. Embebe la transcripción, llama a `POST /api/v1/search` y, si el endpoint la rechaza, corre el mismo `SemanticRetriever` sin la validación HTTP. No agrega comportamiento al servicio.
+- [`examples/transcripts/`](examples/transcripts/): las tres reuniones del curso (clara, ambigua y difícil) y la plantilla del entregable.
+
+Lo que mostró el trace sobre el corpus real (17 presupuestos, 60 chunks):
+
+| Observación | Dato |
+|---|---|
+| El endpoint rechaza transcripciones | 422: `query` admite hasta 2000 caracteres y las tres transcripciones lo superan |
+| Distancias comprimidas | Top-5 entre 0.608 y 0.644; el corpus entero entre 0.608 y 0.775 |
+| Resultados clónicos | 4 de 5 del mismo presupuesto (`BUD-2024-005`) |
+| Lo útil queda afuera | El MVP de 160 h (`BUD-2024-017`), el de escala parecida al cliente, aparece desde el puesto 7 |
+| Contraprueba con un brief en inglés técnico | Mejor distancia 0.443 (−0.165), el MVP entra al top-5, 3 presupuestos distintos |
+
+Conclusión: la información está en el corpus; lo que falla es usar la transcripción como consulta. Por eso la primera pieza de la sesión es la reformulación de la consulta.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -1087,10 +1112,12 @@ estimador-cag/
 │   └── ingestion/           # Catálogo, Document, parsers, limpieza, PII (Sesión 6)
 ├── data/                    # Datos de ejemplo y catálogo de fuentes
 ├── evals/                   # Golden dataset, métricas, runner y stress test
-├── scripts/                 # Pre-flight, demos y compare
+├── examples/transcripts/    # Reuniones de ejemplo (Sesión 9)
+├── scripts/                 # Pre-flight, demos, compare y trace
 ├── streamlit_app.py         # Cliente
 ├── tests/
 ├── ARCHITECTURE.md
+├── arquitectura-actual.md   # Diagnóstico de la Sesión 9
 └── pyproject.toml
 ```
 
