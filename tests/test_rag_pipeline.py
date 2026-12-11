@@ -19,9 +19,9 @@ from app.generation.rag.schemas import (
     WorkModule,
 )
 from app.main import app
-from tests.conftest import llm_call
+from tests.conftest import AUTH, llm_call
 
-client = TestClient(app)
+client = TestClient(app, headers=AUTH)
 TRANSCRIPT = Path("examples/transcripts/02_ambiguous.txt").read_text()
 QUERY = EstimationQuery(function="Online store", sector="ecommerce")
 

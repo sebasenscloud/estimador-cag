@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 from app.config import settings
 from app.foundation.persistence.database import Base
+from app.generation.rag import idempotency  # noqa: F401 — registra idempotency_keys
 from app.generation.rag.store import models  # noqa: F401 — registra las tablas
 
 config = context.config

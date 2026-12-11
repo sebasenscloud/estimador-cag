@@ -28,11 +28,12 @@ from app.generation.rag.ingest_service import RagIngestService
 from app.generation.rag.retriever import SemanticRetriever
 from app.generation.rag.store.models import ChunkRow, DocumentRow
 from app.main import app
+from tests.conftest import AUTH
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW = json.loads((ROOT / "data/budgets_sample.json").read_text(encoding="utf-8"))
 TEST_DB = "estimator_test"
-client = TestClient(app)
+client = TestClient(app, headers=AUTH)
 
 
 class FakeEmbeddings:
@@ -458,3 +459,38 @@ def test_retrieved_chunks_carry_their_parent_budget_totals(sessionmaker):
     expected_hours = sum(c["estimated_hours"] for c in RAW[4]["components"])
     assert {chunk["budget_total_hours"] for chunk in data["chunks"]} == {expected_hours}
     assert {chunk["budget_components"] for chunk in data["chunks"]} == {4}
+
+
+def test_idempotency_store_round_trip_and_ttl(sessionmaker):
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from app.generation.rag.idempotency import IdempotencyRow, IdempotencyStore
+
+    store = IdempotencyStore(sessionmaker, ttl=timedelta(hours=1))
+
+    async def scenario():
+        async with sessionmaker() as session, session.begin():
+            await session.execute(delete(IdempotencyRow))
+        assert await store.get("k-0001", scope="s") is None
+
+        await store.put("k-0001", scope="s", request_hash="h1", response={"a": 1})
+        # Un segundo put con la key vigente no pisa la respuesta original.
+        await store.put("k-0001", scope="s", request_hash="h2", response={"a": 2})
+        stored = await store.get("k-0001", scope="s")
+        assert (stored.request_hash, stored.response) == ("h1", {"a": 1})
+        assert await store.get("k-0001", scope="otro") is None
+
+        # Vencida: no se devuelve y un put nuevo la reemplaza.
+        async with sessionmaker() as session, session.begin():
+            await session.execute(
+                update(IdempotencyRow).values(
+                    created_at=func.now() - timedelta(hours=2)
+                )
+            )
+        assert await store.get("k-0001", scope="s") is None
+        await store.put("k-0001", scope="s", request_hash="h3", response={"a": 3})
+        assert (await store.get("k-0001", scope="s")).response == {"a": 3}
+
+    asyncio.run(scenario())

@@ -29,6 +29,7 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.32",
     "pyyaml>=6.0",
+    "slowapi>=0.1.10",
     "spacy>=3.7,<3.9",
     "sqlalchemy[asyncio]>=2.0",
     "streamlit>=1.66.1",

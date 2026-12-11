@@ -25,6 +25,23 @@ def llm_call(result, purpose: str = "estimation") -> LLMCall:
     )
 
 
+TEST_API_KEY = "test-key-no-es-un-secreto"
+AUTH = {"X-API-Key": TEST_API_KEY}
+
+
+@pytest.fixture(autouse=True)
+def service_layer(monkeypatch):
+    """Keys de prueba para los routers protegidos y limiter apagado.
+
+    Los tests mandan `AUTH`; los que prueban el rate limiting lo encienden.
+    """
+    from app.api.rate_limiting import limiter
+
+    monkeypatch.setattr(settings, "retrieval_api_key", TEST_API_KEY)
+    monkeypatch.setattr(settings, "estimate_api_key", TEST_API_KEY)
+    monkeypatch.setattr(limiter, "enabled", False)
+
+
 @pytest.fixture(autouse=True)
 def block_real_llm_calls(monkeypatch):
     """Red de seguridad: ningún test puede llamar al LLM real (cuesta dinero).

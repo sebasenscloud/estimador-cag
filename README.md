@@ -1322,6 +1322,37 @@ Lo que muestra:
 - No hubo ninguna cita inventada.
 - La generación es el 85% de la latencia. Para la UI eso pide streaming o un progreso por etapas.
 
+### Vivo · paso 8: capa de datos como servicio
+
+Los endpoints de la sesión 9 cuestan dinero (embeddings y 2 o 3 llamadas al LLM por estimación). Antes de exponerlos, tres protecciones:
+
+| Protección | Cómo | Por qué así |
+|---|---|---|
+| **API key por router** ([`security.py`](app/api/security.py)) | Header `X-API-Key`. `RETRIEVAL_API_KEY` para `/retrieval/search`, `ESTIMATE_API_KEY` para `/estimate/from-transcript` y las etapas | Quien puede buscar no puede estimar, y cada key se revoca por separado. Se compara con `secrets.compare_digest`: `==` corta en el primer carácter distinto y el tiempo de respuesta filtra el prefijo. **Sin key configurada, 503**: cerrado por defecto, nunca abierto por olvido |
+| **Rate limiting por key** ([`rate_limiting.py`](app/api/rate_limiting.py), slowapi) | 10/min para estimar, 30/min las etapas, 120/min el retrieval (`RATE_LIMIT_*`). La 429 trae `Retry-After` | Por key y no por IP: clientes detrás del mismo NAT no comparten cupo, y rotar IPs no esquiva el límite. El bucket es un hash de la key, así el secreto no queda en el storage |
+| **Idempotencia** ([`idempotency.py`](app/generation/rag/idempotency.py)) | Header `Idempotency-Key`. Misma key y mismo cuerpo → la respuesta guardada, con `Idempotent-Replayed: true`. Misma key con **otro** cuerpo → 409 | Un cliente que reintenta tras un timeout no paga dos veces. El 409 lo agregamos nosotros: sin él, reusar una key por error devuelve la estimación de *otra* transcripción |
+
+Decisiones propias:
+
+- **Idempotencia en Postgres, no en Redis** (migración `0002`, tabla `idempotency_keys`). Redis no está en el stack y Postgres sí. Sobrevive reinicios y lo comparten todos los workers.
+- **Solo se guardan las respuestas exitosas**, incluida «insufficient». Un error se puede reintentar.
+- **Si la base de idempotencia falla, se sigue sin ella** (*fail open*, con log). La estimación no tiene efectos secundarios: a lo sumo se paga dos veces.
+- **Las rutas de sesiones anteriores** (`/api/v1/estimate`, sesiones, ingesta) **siguen abiertas**. Protegerlas es un cambio aparte.
+
+Límites conocidos:
+
+- El limiter cuenta en memoria del proceso. Con varios workers cada uno cuenta por su lado, y hace falta un storage compartido (`storage_uri` de slowapi).
+- Dos pedidos *simultáneos* con la misma key corren los dos. Se evita reservando la key con un estado «processing».
+- Las repeticiones y los 409 también cuentan para el límite.
+
+Prueba real con un límite de 3/min: sin key, 401; con la key de retrieval, 401; primera estimación en 3,8 s; repetición con la misma key en **9 ms y el mismo JSON**; misma key con otro texto, 409; la cuarta llamada del minuto, 429. Hubo **una sola llamada al LLM** en toda la prueba.
+
+```bash
+curl -X POST localhost:8000/api/v1/estimate/from-transcript \
+  -H "X-API-Key: $ESTIMATE_API_KEY" -H "Idempotency-Key: reunion-casa-castano-01" \
+  -H "Content-Type: application/json" -d @pedido.json
+```
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

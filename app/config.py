@@ -106,6 +106,19 @@ class Settings(BaseSettings):
     rag_generation_max_tokens: int = 8000
     rag_max_context_tokens: int = 16384
     rag_context_order: Literal["relevance", "u_pattern"] = "relevance"
+    # Sesión 9 · capa de datos como servicio. Una key por router: quien puede
+    # buscar no puede estimar (y al revés). Sin key configurada, el router
+    # responde 503: cerrado por defecto, nunca abierto por olvido.
+    retrieval_api_key: str | None = None
+    estimate_api_key: str | None = None
+    # Límites por API key (sintaxis de slowapi/limits). La estimación es lo más
+    # caro: cada llamada son 2 o 3 llamadas al LLM.
+    rate_limit_enabled: bool = True
+    rate_limit_retrieval: str = "120/minute"
+    rate_limit_estimate: str = "10/minute"
+    rate_limit_stages: str = "30/minute"
+    # Cuánto se recuerda una Idempotency-Key (el mismo pedido no se paga dos veces).
+    idempotency_ttl_hours: int = 24
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 
