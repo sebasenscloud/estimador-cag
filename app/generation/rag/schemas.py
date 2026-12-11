@@ -238,6 +238,12 @@ class RetrievedChunk(BaseModel):
     year: int | None = None
     module: str | None = None
     estimated_hours: int | None = None
+    budget_total_hours: int | None = Field(
+        default=None, description="Horas totales del presupuesto padre."
+    )
+    budget_components: int | None = Field(
+        default=None, description="Componentes/tareas del presupuesto padre."
+    )
     metadata: dict
 
 

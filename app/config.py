@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     # calibrados con scripts/calibrate_threshold_s09.py (ver README).
     rag_top_k: int = 10
     rag_distance_threshold: float = 0.6
+    # Sesión 9 · augmentation: tokens máximos del bloque de contexto (se recortan
+    # chunks enteros, del menos relevante) y orden de las fuentes: relevance (el
+    # más relevante primero) o u_pattern (alterna principio y final, contra
+    # «lost in the middle» cuando K crece).
+    rag_max_context_tokens: int = 16384
+    rag_context_order: Literal["relevance", "u_pattern"] = "relevance"
     estimator_api_url: str = "http://127.0.0.1:8000"
     estimator_api_timeout: float = 300.0
 

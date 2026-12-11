@@ -116,7 +116,9 @@ class SemanticRetriever:
         3. Umbral: quedan los que tienen distance < umbral (estricto, igual que
            pgvector-health). Va después del LIMIT por la trampa de los
            iterative scans (ver `ChunkStore.search_filtered`).
-        4. Nada pasó → soft-fail: `chunks=[]`, `low_confidence=True`.
+        4. A los que quedan se les suman los totales de su presupuesto padre
+           (componentes y horas), para que la generación vea la escala.
+        5. Nada pasó → soft-fail: `chunks=[]`, `low_confidence=True`.
 
         `top_k` y `distance_threshold` en None usan RAG_TOP_K y
         RAG_DISTANCE_THRESHOLD.
@@ -130,6 +132,10 @@ class SemanticRetriever:
                 rows, candidates = await self._store.search_filtered(
                     session, query_vector=query_vector, top_k=top_k, filters=filters
                 )
+                kept = [row for row in rows if float(row.distance) < threshold]
+                totals = await self._store.budget_totals(
+                    session, sorted({row.document_id for row in kept})
+                )
         except Exception as error:
             logger.error(
                 "rag_retrieval_failed",
@@ -138,9 +144,8 @@ class SemanticRetriever:
             )
             raise RetrievalError("Falló la consulta al vector store.") from error
 
-        kept = [row for row in rows if float(row.distance) < threshold]
         result = RetrievalResult(
-            chunks=[_retrieved_chunk(row) for row in kept],
+            chunks=[_retrieved_chunk(row, totals.get(row.document_id)) for row in kept],
             low_confidence=not kept,
             top_k=top_k,
             distance_threshold=threshold,
@@ -166,9 +171,10 @@ class SemanticRetriever:
         return result
 
 
-def _retrieved_chunk(row) -> RetrievedChunk:
-    """Fila → chunk tipado; los campos de la metadata quedan a mano para citar."""
+def _retrieved_chunk(row, totals: tuple[int, int] | None = None) -> RetrievedChunk:
+    """Fila → chunk tipado; la metadata y los totales del padre quedan a mano."""
     metadata = row.metadata_ or {}
+    components, total_hours = totals or (None, None)
     return RetrievedChunk(
         id=row.id,
         document_id=row.document_id,
@@ -180,5 +186,7 @@ def _retrieved_chunk(row) -> RetrievedChunk:
         year=metadata.get("year"),
         module=metadata.get("module"),
         estimated_hours=metadata.get("estimated_hours"),
+        budget_total_hours=total_hours,
+        budget_components=components,
         metadata=metadata,
     )

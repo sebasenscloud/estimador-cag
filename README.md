@@ -1224,6 +1224,33 @@ Lecturas:
 - Con 297 chunks, el filtro de sector casi no cambia el resultado (el corpus ya separa bien por sector). Está para cuando el corpus crezca y los sectores se mezclen.
 - **Ojo con filtrar solo tareas** (`chunk_types: ["historical_task"]`): en una prueba con una consulta corta de la reunión ambigua, las 5 tareas devueltas quedaron entre 0.524 y 0.582, cerca del 0.6. Las tareas son textos breves y de plantilla, así que quedan más lejos que los componentes de la Sesión 8. Si el pipeline filtra por tipo de chunk, hay que volver a correr la calibración con ese filtro.
 
+### Vivo · paso 4: ensamblar el contexto (augmentation)
+
+El antipatrón es `"\n\n".join(chunk.content for chunk in chunks)`: el modelo no sabe dónde termina una fuente, no tiene con qué id citarla y mezcla datos de proyectos distintos como si fueran uno. [`context_assembler.py`](app/generation/rag/context_assembler.py) arma en cambio un bloque con estructura:
+
+```xml
+<budget id="TASK-2024-0003" sector="ecommerce" year="2024" total_hours="507" total_components="17" retrieved_components="2">
+<source id="30206" chunk_type="historical_task" module="Checkout & Cart" estimated_hours="24" distance="0.456">
+Module: Checkout & Cart
+Component: Promotions & coupons
+Description: Discount rules, coupons and loyalty points. …
+</source>
+<source id="30205" …>…</source>
+</budget>
+<budget id="TASK-2022-0010" …>…</budget>
+```
+
+| Decisión | Por qué |
+|---|---|
+| **`<source id=…>` con la metadata como atributos** | El modelo ve dónde empieza y termina cada fuente y con qué id citarla. La distancia va como atributo: es una señal explícita de relevancia |
+| **Agrupado en `<budget>` con los totales del padre** (agregado nuestro; el curso usa `<source>` sueltos) | Resuelve el fallo 5 del diagnóstico: «24 h» solo no dice nada sin saber que es una de 17 tareas de un proyecto de 507 h. Además deja explícito qué fuentes son del mismo proyecto. Los totales se calculan en SQL sumando los chunks del mismo documento (`ChunkStore.budget_totals`), sin reingerir |
+| **Orden: el más relevante primero** | Los presupuestos van por su mejor distancia y, dentro de cada uno, sus chunks por distancia. Con K=10 el efecto *lost in the middle* es chico; `RAG_CONTEXT_ORDER=u_pattern` alterna principio y final para cuando K crezca |
+| **Recorte por chunk entero** (`RAG_MAX_CONTEXT_TOKENS`, 16.384) | Si no entra, se descartan chunks enteros empezando por el menos relevante. Un chunk partido es peor que uno menos. Los tokens se cuentan con el XML incluido: los delimitadores también se pagan |
+| **Contenido neutralizado** | Solo se escapan `<` y `>`: un chunk no puede cerrar su `</source>` ni inyectar etiquetas. El `&` queda legible («Checkout & Cart»); escaparlo costaba un 7% más de tokens (1349 contra 1257) y ensuciaba el texto |
+| **`AssembledContext.sources`** | Son las fuentes que el modelo efectivamente ve. Contra ellas se validan las citas después de generar: citar algo que quedó recortado también es inventar |
+
+Con la consulta de Casa Castaño filtrada por ecommerce, quedan **10 fuentes de 4 presupuestos en 1257 tokens**. Con un tope de 600 tokens entran las 4 más relevantes y se descartan 6 enteras.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):

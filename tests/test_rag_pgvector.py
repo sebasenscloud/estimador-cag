@@ -441,3 +441,20 @@ def test_retrieval_without_openai_key_is_503(monkeypatch):
     monkeypatch.setattr(settings, "openai_api_key", None)
 
     assert retrieval({"query": "payment"}).status_code == 503
+
+
+def test_retrieved_chunks_carry_their_parent_budget_totals(sessionmaker):
+    ingest_mixed_sectors(sessionmaker)
+    use_retriever(sessionmaker)
+
+    data = retrieval(
+        {
+            "query": "payment",
+            "distance_threshold": 2.0,
+            "filters": {"sectors": ["ecommerce"]},
+        }
+    ).json()
+
+    expected_hours = sum(c["estimated_hours"] for c in RAW[4]["components"])
+    assert {chunk["budget_total_hours"] for chunk in data["chunks"]} == {expected_hours}
+    assert {chunk["budget_components"] for chunk in data["chunks"]} == {4}

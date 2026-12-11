@@ -195,3 +195,30 @@ class ChunkStore:
             .limit(top_k)
         )
         return list((await session.execute(statement)).all()), int(candidates)
+
+    async def budget_totals(
+        self, session: AsyncSession, document_ids: list[int]
+    ) -> dict[int, tuple[int, int]]:
+        """Totales del presupuesto padre: `{document_id: (componentes, horas)}`.
+
+        Un chunk es un componente suelto («Cart and checkout · 140 h») y pierde
+        la escala del proyecto (diagnóstico, fallo 5). Se reconstruye sumando
+        los chunks del mismo documento: un documento = un presupuesto, así que
+        no hace falta reingerir nada para tenerlo.
+        """
+        if not document_ids:
+            return {}
+        hours = cast(ChunkRow.metadata_["estimated_hours"].astext, Integer)
+        statement = (
+            select(
+                ChunkRow.document_id, func.count(), func.coalesce(func.sum(hours), 0)
+            )
+            .where(ChunkRow.document_id.in_(document_ids))
+            .group_by(ChunkRow.document_id)
+        )
+        return {
+            document_id: (int(components), int(total))
+            for document_id, components, total in (
+                await session.execute(statement)
+            ).all()
+        }

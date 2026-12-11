@@ -34,6 +34,10 @@ class FakeStore:
             raise ConnectionError("la base no responde")
         return self.rows[:top_k], self.candidates
 
+    async def budget_totals(self, session, document_ids):
+        self.calls.append({"totals_for": document_ids})
+        return {document_id: (6, 160) for document_id in document_ids}
+
 
 class FakeSession:
     async def __aenter__(self):
