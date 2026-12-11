@@ -14,7 +14,8 @@ app/
 │   ├── cag/            cache de respuestas (exact match)
 │   ├── conversation/   sesiones, compresión (resumen + anclas), tier, metadata
 │   ├── agentic/        Actor-Critic-Boss
-│   └── rag/            embeddings y similitud (chunking en la Sesión 7)
+│   └── rag/            chunking, embeddings, store pgvector (S7-S8); reformulación,
+│                       retriever, contexto, generación, validación y pipeline (S9)
 ├── foundation/     ← infraestructura: LLM, prompts, guardrails, adjuntos
 └── ingestion/      ← preparar el corpus (Sesión 6): catálogo, Document, limpieza, PII
 ```
@@ -28,7 +29,7 @@ api  →  domain  →  generation  →  foundation
 
 | Capa | Qué contiene | Puede importar de |
 |---|---|---|
-| `api` | `estimations`, `sessions`, `ingestion` (routers) | `domain`, `ingestion` |
+| `api` | `estimations`, `sessions`, `ingestion`; S8-S9: `embeddings`, `search`, `retrieval`, `rag_estimate`, `security`, `rate_limiting` | `domain`, `ingestion`; los routers de RAG, `generation.rag` (ver abajo) |
 | `domain` | `estimation_service`, `session_estimation_service`, `schemas/` | `generation`, `foundation` |
 | `generation` | `cag`, `conversation`, `agentic`, `rag` | `foundation` (y los schemas de `domain`) |
 | `foundation` | `llm/` (wrapper, métricas), `prompts/`, `guardrails/`, `attachments/` | nada de las capas de arriba |
@@ -70,3 +71,21 @@ contrato de lo que se genera.
 - El servicio de sesiones está en su propio archivo
   (`domain/session_estimation_service.py`); el curso lo une a
   `estimation_service.py`.
+
+## Sesión 9: el pipeline RAG y la capa `api`
+
+Los routers de RAG (`search`, `retrieval`, `rag_estimate`) importan de
+`generation.rag` sin pasar por `domain`. Es una excepción a propósito: el
+caso de uso ya es el orquestador `generation/rag/pipeline.py`, y un servicio
+en `domain` solo lo reenviaría. Si el RAG llega a mezclarse con reglas del
+estimador del CAG (sesiones, memoria del proyecto), ese caso de uso combinado
+va en `domain`.
+
+```
+transcripción → guardrail → query_reformulator → retriever ─┬→ soft-fail («insufficient»)
+                                                            └→ context_assembler → generator + validation
+```
+
+La seguridad del servicio (API keys, rate limiting) vive en `api`, porque es
+transporte. La idempotencia vive en `generation/rag/idempotency.py`, porque
+guarda respuestas del pipeline en Postgres.

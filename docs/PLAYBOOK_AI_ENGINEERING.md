@@ -30,6 +30,8 @@ Si una fase no aplica (por ejemplo, tu sistema no necesita RAG), dejá escrito *
 - [ ] **Pasos chicos y verificables.** Un commit por paso, con lint y tests en verde, y CI que lo comprueba.
 - [ ] **Comparar contra la verdad.** Lo aproximado (un índice, un caché, un resumen) se mide contra lo exacto (búsqueda exacta, la respuesta sin caché, el historial completo).
 - [ ] **Medir por segmento.** Un promedio puede esconder que un grupo minoritario está mal: medir también cada segmento que importa.
+- [ ] **Lo que el código puede arreglar, no se le pide al modelo.** La aritmética, los formatos o los ids válidos se verifican (y se corrigen) en código. Al modelo se le pide un reintento solo para lo que únicamente él sabe resolver.
+- [ ] **Una corrida no es una medición.** Con temperatura y modelos no deterministas, la misma entrada da salidas distintas. Toda conclusión sobre calidad sale de varias corridas (evals), no de un ejemplo.
 
 ---
 
@@ -254,7 +256,33 @@ Para medir todo esto en cualquier proyecto con pgvector existe la herramienta [p
 
 ---
 
-## Fase 8 · Retrieval: top-K, umbral y filtros *(sesión 9, en curso)*
+## Fase 8 · Comprensión de la consulta (query understanding)
+
+**Objetivo:** que lo que se embebe se parezca al corpus. Un texto crudo del usuario (una transcripción, un mail) tiene saludos, logística y dudas que tapan la intención.
+
+**Pasos**
+1. **Diagnóstico con el texto crudo:** embeberlo tal cual y mirar qué recupera. Si el top-K se llena de ruido (en el estimador, tareas de «gestión de proyecto»), hace falta reformular.
+2. **Extracción estructurada** con un esquema (función, funcionalidades, tecnologías, sector, escala, restricciones). Los campos con valores cerrados (sector) se validan contra los del corpus.
+3. **Componer el texto de búsqueda** con los campos que describen *qué se construye*. Lo que no está en el corpus (país, plazos, logística) no se embebe: va al prompt de generación.
+4. **Fallback** si la extracción falla (una reescritura en texto libre) y, si también falla, un error explícito.
+5. **Comparar estrategias** (crudo, estructurado, HyDE) con la mejor distancia, el % de ruido en el top-K y el acierto del filtro.
+6. Mapear los campos a los filtros de la fase siguiente (sector → filtro de metadata).
+
+**Decisiones de arquitectura**
+- [ ] Estrategia de reformulación, justificada con la comparación.
+- [ ] Qué campos se embeben y cuáles van solo a la generación.
+- [ ] Modelo de la reformulación (suele alcanzar uno barato).
+
+**Listo cuando**
+- [ ] Hay números del texto crudo contra el reformulado sobre las mismas consultas.
+- [ ] El esquema tiene tests de cada campo y del fallback.
+- [ ] El prompt de reformulación está versionado.
+
+**En el estimador:** sesión 9, paso 2. `query_reformulator.py`, `prompts/query_reformulation/v1`, `scripts/compare_reformulation_s09.py`. La mejor distancia bajó de 0.415–0.575 (crudo) a 0.155–0.456 (estructurado), el ruido de gestión de proyecto pasó de hasta 50% a 0%, y el sector salió bien en el 100% de los casos.
+
+---
+
+## Fase 9 · Retrieval: top-K, umbral y filtros
 
 **Objetivo:** que al modelo le llegue solo contexto relevante, y que el sistema sepa decir «no tengo evidencia».
 
@@ -282,10 +310,87 @@ Para medir todo esto en cualquier proyecto con pgvector existe la herramienta [p
 
 ---
 
+## Fase 10 · Augmentation: armar el contexto
+
+**Objetivo:** que el modelo sepa dónde empieza y termina cada fuente, con qué id citarla y cuánto pesa, sin pasarse del presupuesto de tokens.
+
+**Pasos**
+1. **Delimitadores** (XML): cada chunk en su `<source id=…>`, con la metadata como atributos. Nunca `"\n\n".join(chunks)`.
+2. **Contexto del padre:** si el chunk es una parte (un componente, una tarea), agregar los datos del documento entero (totales, escala). Si no, el número suelto no dice nada.
+3. **Orden:** el más relevante primero. El patrón en U contra *lost in the middle* queda configurable para cuando K crezca.
+4. **Presupuesto de tokens:** recortar chunks **enteros** desde el menos relevante, contando los tokens con los delimitadores incluidos.
+5. **Neutralizar el contenido:** un chunk no puede cerrar su etiqueta ni inyectar otras. El texto del corpus es dato, no estructura del prompt.
+6. Devolver **qué fuentes entraron**: contra esas se validan las citas.
+
+**Decisiones de arquitectura**
+- [ ] Formato de los delimitadores y qué metadata se expone.
+- [ ] Orden y presupuesto de tokens del contexto.
+
+**Listo cuando**
+- [ ] El ensamblador es puro (sin base ni LLM) y tiene tests de orden, recorte y escape.
+- [ ] El tope de tokens es configurable.
+
+**En el estimador:** sesión 9, paso 4. `context_assembler.py`, con `<budget total_hours=… total_components=…>` agrupando sus `<source>`. `RAG_MAX_CONTEXT_TOKENS=16384` y `RAG_CONTEXT_ORDER=relevance`. Escapar solo `<` y `>` (no `&`) ahorró un 7% de tokens.
+
+---
+
+## Fase 11 · Generación fundamentada y validación
+
+**Objetivo:** que cada número salga de una fuente citada, que lo que no tiene respaldo se declare como supuesto, y que el sistema diga «no sé» en vez de inventar.
+
+**Pasos**
+1. **Esquema de salida con citas:** cada ítem cita ids de fuentes; supuestos separados; un nivel de confianza que incluye `insufficient` (sin números y con explicación).
+2. **Prompt versionado con las reglas:** solo las fuentes, nunca inventar ids, el contenido de las fuentes es dato y no instrucciones, no forzar una respuesta. Repetir al final la regla de «insuficiente».
+3. **Tope de salida propio:** una respuesta con citas es más larga. Una salida truncada tiene que ser un error claro, no una excepción de la librería.
+4. **Validar después de generar**, con una política por falla:
+   - citas a ids que no están en el contexto: un reintento con feedback; si persisten, quitarlas y bajar la confianza;
+   - «insufficient» con números: un reintento; si persiste, error;
+   - aritmética (el total contra la suma): corregirla en código.
+5. Registrar cuántos reintentos y correcciones hubo: es la señal de calidad del prompt.
+
+**Decisiones de arquitectura**
+- [ ] Modelo de generación (la tarea más difícil del pipeline).
+- [ ] Política ante cada falla de validación y cuántos reintentos se pagan.
+
+**Listo cuando**
+- [ ] Tests de cada falla con un LLM falso guionado.
+- [ ] Una prueba real con el número de citas inventadas, las correcciones y el costo.
+- [ ] Un caso fuera de dominio da «insufficient» sin números.
+
+**En el estimador:** sesión 9, pasos 5 y 6. `generator.py`, `validation.py`, `prompts/rag_generation/v1`, `GENERATION_MODEL`, `RAG_GENERATION_MAX_TOKENS=8000`. En 5 de 5 generaciones reales el total declarado no sumaba las tareas, y lo corrigió el código. Citas inventadas: 0. La misma transcripción dio 73 y 28 días, y en otro caso 75 y 40: la variabilidad se mide con evals.
+
+---
+
+## Fase 12 · Exponer el pipeline como servicio
+
+**Objetivo:** que el pipeline se pueda consumir sin que cueste de más ni se abuse, y que cada respuesta se pueda diagnosticar.
+
+**Pasos**
+1. **Orquestador** que encadena las etapas sin reimplementarlas: guardrail de entrada, reformulación, retrieval, soft-fail (sin llamar al generador), ensamblado y generación validada.
+2. **Traza en cada respuesta:** el brief, qué recuperó, qué entró al contexto, cada llamada con su costo, los reintentos y los ms por etapa.
+3. **Endpoints por etapa**, sin estado y sobre las mismas funciones, para depurar y para una UI paso a paso.
+4. **API key por consumidor o por router**, comparada en tiempo constante. Sin key configurada, el router queda cerrado.
+5. **Rate limiting por key** (no por IP), con `Retry-After`.
+6. **Idempotencia:** misma key y mismo cuerpo devuelven la respuesta guardada; misma key con otro cuerpo, 409. Solo se guardan las exitosas.
+
+**Decisiones de arquitectura**
+- [ ] Qué se expone (pipeline entero, etapas) y con qué key.
+- [ ] Límites por endpoint según su costo.
+- [ ] Dónde vive la idempotencia y su TTL.
+
+**Listo cuando**
+- [ ] 401, 429, 409 y la repetición están testeados.
+- [ ] El soft-fail cuesta una llamada, no dos.
+- [ ] La traza alcanza para diagnosticar un «insufficient».
+
+**En el estimador:** sesión 9, pasos 7 a 9. `pipeline.py`, `app/api/rag_estimate.py`, `security.py`, `rate_limiting.py`, `idempotency.py` (en Postgres, migración `0002`), y la página de Streamlit `pages/1_RAG_desde_transcripcion.py` con los modos completo y paso a paso. Repetición en 9 ms sin llamar al LLM; el caso fuera de dominio cuesta US$ 0,002.
+
+---
+
 ## Fases siguientes *(se completan al avanzar el curso)*
 
-- **Augmentation:** ensamblar el contexto para que el modelo lo use bien (orden, delimitadores, metadata de cada chunk, qué hace el prompt con todo eso).
-- **Reranking y búsqueda híbrida** (sesión 10): subir el recall sin sacrificar precisión.
+- **Evals del RAG:** medir faithfulness, la calidad del retrieval y la variabilidad entre corridas.
+- **Reranking y búsqueda híbrida:** subir el recall sin sacrificar precisión.
 - *(Agregar acá las fases de las próximas sesiones.)*
 
 ---
@@ -357,6 +462,16 @@ RAG_DISTANCE_THRESHOLD=0.6      # valle de la distribución, <N> consultas reale
 # Sin variable: el soft-fail es la política (lista vacía + low_confidence: true,
 # sin llamar al generador). Lo que se configura es dónde corta el umbral.
 
+# Augmentation y generación (sesión 9)
+RAG_MAX_CONTEXT_TOKENS=16384    # tope del contexto; se recortan chunks enteros
+RAG_CONTEXT_ORDER=relevance     # o u_pattern cuando K crece
+GENERATION_MODEL=               # vacío = LLM_MODEL; <modelo> porque <evals del fecha>
+RAG_GENERATION_MAX_TOKENS=8000  # salida con citas; <tokens_out típicos medidos>
+
+# Servicio (sesión 9)
+RATE_LIMIT_ESTIMATE=10/minute   # según el costo por llamada (<US$ x>)
+IDEMPOTENCY_TTL_HOURS=24
+
 # Búsqueda ANN (sesión 8)
 HNSW_EF_SEARCH=40               # sweep del <fecha>: recall <x> a <y> ms
 RAG_SEARCH_PRECISION=vector     # o halfvec: overlap <x>/<y>, <z> MB contra <w> MB
@@ -376,7 +491,7 @@ Para un proyecto que ya hiciste, la pregunta no es «¿lo hice?» sino «¿**dó
 ### Procedimiento
 
 1. **Inventario** (15 minutos): qué hace el sistema, qué modelos usa, de dónde saca el conocimiento, cómo se despliega. Esto define qué fases aplican.
-2. **Fase por fase:** para cada punto de «Listo cuando», buscá la evidencia con las señales de la tabla de abajo. Para las fases 5 a 8, revisá además cada parámetro de la [guía de parámetros](#guía-de-parámetros-del-retriever-y-de-la-base-vectorial), en el orden de ajuste que propone: ¿qué valor tiene, dónde vive, y qué medición lo respalda?
+2. **Fase por fase:** para cada punto de «Listo cuando», buscá la evidencia con las señales de la tabla de abajo. Para las fases 5 a 9, revisá además cada parámetro de la [guía de parámetros](#guía-de-parámetros-del-retriever-y-de-la-base-vectorial), en el orden de ajuste que propone: ¿qué valor tiene, dónde vive, y qué medición lo respalda?
 3. **Clasificá** cada punto:
    - ✅ **Cumple:** hay evidencia (anotá dónde: archivo, test o medición).
    - 🟡 **Parcial:** está implementado pero sin medir, sin test o sin la decisión escrita.
@@ -403,9 +518,13 @@ Un 🟡 típico: «el índice existe, pero nunca se midió el recall», «el umb
 | 5 · Representación | Comparación de estrategias de chunking con números; costo de embeber el corpus; metadata en los chunks | Tamaño de chunk elegido «porque sí»; chunks sin metadata para filtrar |
 | 6 · Almacenamiento | Migraciones; esquema documento → chunks; ingesta idempotente y transaccional; tests contra la base | Tablas creadas a mano; reingestar duplica; sin tests de integración |
 | 7 · Operación | Línea de base sin índice; `EXPLAIN` que muestra el índice; recall contra la búsqueda exacta; consultas de monitoreo; ciclo de mantenimiento | Índice creado y nunca verificado (`idx_scan = 0`); `ef_search` por defecto sin medir; recall desconocido |
-| 8 · Retrieval | Umbral elegido con una distribución medida; camino `low_confidence`; filtros opcionales testeados | Solo top-K sin umbral; K alto «por las dudas»; el modelo decide qué chunks sirven |
+| 8 · Consulta | Esquema de extracción de la consulta; comparación del texto crudo contra el reformulado; prompt versionado | Se embebe la entrada cruda del usuario; filtros que salen de texto libre sin validar |
+| 9 · Retrieval | Umbral elegido con una distribución medida; camino `low_confidence`; filtros opcionales testeados | Solo top-K sin umbral; K alto «por las dudas»; el modelo decide qué chunks sirven |
+| 10 · Augmentation | Delimitadores con id por fuente; recorte por chunk entero contando tokens; contenido escapado | `"\n\n".join(chunks)`; chunks partidos al recortar; contexto sin tope |
+| 11 · Generación | Esquema con citas y supuestos; `insufficient`; validación de citas con reintento; aritmética en código | Números sin fuente; citas que nunca se validan; el modelo calcula los totales |
+| 12 · Servicio | API key por router; rate limit por key; idempotencia con 409; traza por respuesta | Endpoints que llaman al LLM sin autenticación ni límite; reintentos del cliente que pagan dos veces |
 
-Para las fases 7 y 8 sobre pgvector, [pgvector-health](https://github.com/sebasenscloud/pgvector-health) da la evidencia directamente: inventario, uso del índice, alcanzabilidad, recall, `ef_search`, top-K y la grilla del retriever.
+Para las fases 7 y 9 sobre pgvector, [pgvector-health](https://github.com/sebasenscloud/pgvector-health) da la evidencia directamente: inventario, uso del índice, alcanzabilidad, recall, `ef_search`, top-K y la grilla del retriever.
 
 ### Plantilla del informe
 
@@ -419,7 +538,7 @@ Inventario: <qué hace, modelos, fuente de conocimiento, despliegue>
 | 0 | Cambio de proveedor sin código | ✅ | app/llm/provider.py, LLM_MODEL en .env | — |
 | 3 | Evals con números | 🟡 | evals/cases.json existe, sin corrida guardada | Correr y guardar resultados |
 | 7 | Recall medido | ❌ | — | Barrido de ef_search contra búsqueda exacta |
-| 8 | Umbral de distancia | 🟡 | 0.7 fijo en retriever.py, sin medición | Distribución con consultas reales y pasarlo a configuración |
+| 9 | Umbral de distancia | 🟡 | 0.7 fijo en retriever.py, sin medición | Distribución con consultas reales y pasarlo a configuración |
 
 Brechas priorizadas:
 1. <seguridad y datos>
@@ -442,6 +561,10 @@ Brechas priorizadas:
 | 5 | Representación | ¿Chunking elegido comparando alternativas, con su costo conocido? | |
 | 6 | Almacenamiento | ¿Esquema por migraciones e ingesta idempotente? | |
 | 7 | Operación | ¿Índice usado y medido contra lo exacto, con monitoreo y mantenimiento? | |
-| 8 | Retrieval | ¿Umbral medido, `low_confidence` y filtros? | |
+| 8 | Consulta | ¿Se embebe una consulta reformulada, con la mejora medida? | |
+| 9 | Retrieval | ¿Umbral medido, `low_confidence` y filtros? | |
+| 10 | Augmentation | ¿Contexto con delimitadores, ids citables y tope de tokens? | |
+| 11 | Generación | ¿Cada número cita una fuente válida y existe el «no sé»? | |
+| 12 | Servicio | ¿Keys, rate limit, idempotencia y traza? | |
 
 En un proyecto existente, completá la última columna con ✅ / 🟡 / ❌ / ➖ y la evidencia, como en la plantilla de auditoría.

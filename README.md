@@ -1353,6 +1353,32 @@ curl -X POST localhost:8000/api/v1/estimate/from-transcript \
   -H "Content-Type: application/json" -d @pedido.json
 ```
 
+### Vivo · paso 9: cliente Streamlit y cierre
+
+La página [`pages/1_RAG_desde_transcripcion.py`](pages/1_RAG_desde_transcripcion.py) aparece como segunda página del cliente, al lado del chat del CAG. Como el chat, solo habla HTTP con la API: no importa el pipeline.
+
+- **Modo completo:** `from-transcript` con una `Idempotency-Key` derivada del texto. Muestra la estimación por módulos (cada tarea con sus fuentes, o «supuesto» si no tiene), los supuestos, las fuentes citadas y la traza: chunks, distancia más cercana, llamadas, costo, ms por etapa y las correcciones de la validación. Si la respuesta sale del registro de idempotencia, lo avisa.
+- **Modo paso a paso:** las cuatro etapas una tras otra, cada una con su artefacto: el brief, la tabla de chunks con su distancia, el bloque XML y la estimación. Si el retrieval da *soft-fail*, se detiene sin llamar al generador.
+- Las keys salen de `ESTIMATE_API_KEY` y `RETRIEVAL_API_KEY` del `.env`. El panel lateral solo dice si están configuradas, y un test verifica que nunca se muestren.
+
+Prueba en el navegador con el transcript 01:
+
+- Modo completo: 75 días en 3 módulos, 4 fuentes citadas, 5 supuestos, US$ 0,018.
+- La segunda vez: «Resultado guardado», sin llamar al LLM.
+- Paso a paso: 1299 tokens de contexto con 3 presupuestos, y **40 días**.
+
+### Qué deja la sesión 9
+
+| Fallo del diagnóstico ([`arquitectura-actual.md`](arquitectura-actual.md)) | Dónde se resolvió |
+|---|---|
+| Se embebía la transcripción cruda: el top-K se llenaba de tareas de gestión de proyecto | Paso 2: reformulación estructurada (ruido de 50% a 0%) |
+| Sin umbral: siempre devolvía K chunks, aunque fueran ruido | Paso 3: umbral calibrado y *soft-fail* |
+| Sin filtros: sectores mezclados | Pasos 2 y 3: el sector del brief filtra por metadata |
+| El modelo no sabía de qué proyecto era cada chunk | Paso 4: `<budget>` con los totales del padre |
+| Números sin fuente y sin «no sé» | Pasos 5 y 6: citas validadas, supuestos explícitos y `insufficient` |
+
+Queda abierto, para la sesión de evals: **la misma entrada da estimaciones muy distintas entre corridas** (73 contra 28 días; 75 contra 40). Validar asegura que cada número esté citado y que la suma cierre, pero no que el número sea estable ni correcto. Eso se mide con evals de varias corridas (faithfulness, calidad del retrieval y dispersión) antes de tocar el prompt o el modelo.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -1361,20 +1387,21 @@ Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dó
 estimador-cag/
 ├── app/
 │   ├── main.py, config.py, logging_config.py
-│   ├── api/                 # Routers HTTP: estimations, sessions, ingestion
+│   ├── api/                 # Routers HTTP; S9: rag_estimate, retrieval, security, rate_limiting
 │   ├── domain/              # Casos de uso (estimación con y sin sesión) y schemas
 │   ├── generation/
 │   │   ├── cag/             # Caché exact-match
 │   │   ├── conversation/    # Sesiones, compresión (resumen + anclas), tier, metadata
 │   │   ├── agentic/         # Actor-Critic-Boss
-│   │   └── rag/             # Embeddings y similitud coseno
+│   │   └── rag/             # Ingesta, store, retriever, reformulador, contexto, generador, validación, pipeline
 │   ├── foundation/          # LLM (wrapper, métricas), prompts, guardrails, adjuntos
 │   └── ingestion/           # Catálogo, Document, parsers, limpieza, PII (Sesión 6)
 ├── data/                    # Datos de ejemplo, catálogo de fuentes y corpus por tareas
 ├── evals/                   # Golden dataset, métricas, runner y stress test
 ├── examples/transcripts/    # Reuniones de ejemplo (Sesión 9)
 ├── scripts/                 # Pre-flight, demos, compare y trace
-├── streamlit_app.py         # Cliente
+├── streamlit_app.py         # Cliente: chat del CAG
+├── pages/                   # Cliente: estimación RAG desde transcripción (Sesión 9)
 ├── tests/
 ├── ARCHITECTURE.md
 ├── arquitectura-actual.md   # Diagnóstico de la Sesión 9
@@ -1493,6 +1520,12 @@ El cliente trabaja **por sesiones**:
 - El panel lateral muestra la **memoria del proyecto** (`project_metadata`), separada de la conversación (el historial), y cuánto texto se extrajo de cada adjunto.
 - **Nueva conversación** crea otra sesión y resetea el estado.
 - Si el servicio se reinicia, la sesión se pierde (vive en memoria del proceso) y el cliente lo avisa.
+
+La segunda página, **RAG desde transcripción** (Sesión 9), estima desde una reunión con citas al histórico, en modo completo o paso a paso. Necesita `ESTIMATE_API_KEY` y `RETRIEVAL_API_KEY` en el `.env`, las mismas que usa el servicio:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 El endpoint de streaming parcial (`POST /api/v1/estimate/stream`) sigue disponible en la API, pero el cliente ya no lo usa: los turnos de sesión devuelven la respuesta completa.
 
