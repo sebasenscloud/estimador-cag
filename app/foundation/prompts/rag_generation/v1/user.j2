@@ -1,0 +1,22 @@
+<project_brief>
+Function: {{ query.function }}
+Features: {{ query.features | join(", ") if query.features else "n/a" }}
+Technologies: {{ query.technologies | join(", ") if query.technologies else "n/a" }}
+Sector: {{ query.sector or "n/a" }}
+Scale: {{ query.scale or "n/a" }}
+Country: {{ query.country or "n/a" }}
+Regulations: {{ query.regulations | join(", ") if query.regulations else "n/a" }}
+Constraints: {{ query.constraints | join(", ") if query.constraints else "n/a" }}
+</project_brief>
+
+<historical_budgets>
+{{ context }}
+</historical_budgets>
+{% if feedback %}
+
+<correction>
+{{ feedback }}
+</correction>
+{% endif %}
+
+Producí ahora la estimación fundamentada, citando los id de los <source> en cada tarea. Si los presupuestos históricos no cubren lo suficiente este proyecto, devolvé confidence="insufficient" y explicá qué falta.

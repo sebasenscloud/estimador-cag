@@ -1068,6 +1068,317 @@ Lo que se prueba con los scripts del vivo o con **pgvector-health** se aplica en
 
 **Regla práctica para llevar un valor probado:** primero probalo en una sesión (`SET ...` en psql o con la herramienta), medí antes y después con la misma muestra (misma semilla), y recién entonces llevalo al `.env`, a los SQL del índice o al `docker-compose.yml`. Los cambios de índice (`m`, `ef_construction`, precisión, métrica) implican reconstruirlo; los de `ef_search` y `random_page_cost`, no.
 
+## Sesión 9: RAG de punta a punta
+
+### Ejercicio previo: diagnóstico arquitectónico
+
+Antes de construir el flujo RAG, se pasó una transcripción real por el sistema tal como quedó en la Sesión 8 para ver dónde se rompe. El diagnóstico completo está en [arquitectura-actual.md](arquitectura-actual.md): diagrama actual, trace anotado, cinco fallos y la arquitectura propuesta.
+
+```bash
+uv run python -m scripts.trace_s09 examples/transcripts/02_ambiguous.txt
+```
+
+- [`scripts/trace_s09.py`](scripts/trace_s09.py): script de cliente. Embebe la transcripción, llama a `POST /api/v1/search` y, si el endpoint la rechaza, corre el mismo `SemanticRetriever` sin la validación HTTP. No agrega comportamiento al servicio.
+- [`examples/transcripts/`](examples/transcripts/): las tres reuniones del curso (clara, ambigua y difícil) y la plantilla del entregable.
+
+Lo que mostró el trace sobre el corpus real (17 presupuestos, 60 chunks):
+
+| Observación | Dato |
+|---|---|
+| El endpoint rechaza transcripciones | 422: `query` admite hasta 2000 caracteres y las tres transcripciones lo superan |
+| Distancias comprimidas | Top-5 entre 0.608 y 0.644; el corpus entero entre 0.608 y 0.775 |
+| Resultados clónicos | 4 de 5 del mismo presupuesto (`BUD-2024-005`) |
+| Lo útil queda afuera | El MVP de 160 h (`BUD-2024-017`), el de escala parecida al cliente, aparece desde el puesto 7 |
+| Contraprueba con un brief en inglés técnico | Mejor distancia 0.443 (−0.165), el MVP entra al top-5, 3 presupuestos distintos |
+
+Conclusión: la información está en el corpus; lo que falla es usar la transcripción como consulta. Por eso la primera pieza de la sesión es la reformulación de la consulta.
+
+### Vivo · paso 1: corpus por tareas
+
+La estimación de esta sesión desglosa el proyecto en **módulos → tareas** («Checkout & Cart → Cart & checkout flow · 27 h»). Para fundamentar cada tarea hace falta evidencia histórica del mismo tamaño, y el corpus de la Sesión 8 tiene componentes enteros de 60 a 300 h.
+
+[`scripts/build_task_corpus.py`](scripts/build_task_corpus.py) genera proyectos históricos sintéticos divididos en módulos y tareas, sin llamar al LLM y con semilla fija: correrlo de nuevo da el mismo corpus, y la ingesta responde 409 a lo que ya está.
+
+```bash
+uv run python -m scripts.build_task_corpus --generate-only   # escribe data/task_corpus.json
+uv run uvicorn app.main:app --port 8000                       # en otra terminal
+uv run python -m scripts.build_task_corpus --ingest-only     # lo carga en pgvector
+```
+
+| Pieza | Cambio | Por qué |
+|---|---|---|
+| `BudgetComponent.module` | Campo opcional en [`schemas.py`](app/generation/rag/schemas.py) | Cada tarea sabe a qué bloque funcional pertenece |
+| Chunker estructural | Agrega `Module: …` al texto embebido y `module` a la metadata, **solo si el componente lo trae** | Los 60 chunks de la Sesión 8 quedan idénticos: no hay que re-embeberlos |
+| `IngestRequest.chunk_type` | Opcional, default `budget_component`; solo minúsculas, números y `_` | Las tareas se graban como `historical_task` en la columna indexada `chunk_type`, para poder filtrarlas en el retriever |
+| `data/task_corpus.json` | 12 proyectos, **237 tareas** de 12 a 69 h, en 15 módulos y 4 sectores | Evidencia con la granularidad de la estimación |
+
+Se borra en cualquier momento: `DELETE FROM documents WHERE document_type = 'historical_task_breakdown';` (los chunks caen en cascada).
+
+**Qué cambió en el trace** (mismo `02_ambiguous.txt`, corpus de 297 chunks):
+
+| Consulta | Top-3 | Lectura |
+|---|---|---|
+| Transcripción cruda | 3 × «Discovery & requirements» (workshops y definición de alcance), 0.575–0.587 | El vector de una reunión se parece a… la tarea de *hacer reuniones*. Prueba más del Fallo 1: la transcripción describe la conversación, no el producto |
+| Brief manual en inglés | 5 × «Checkout & Cart», incluida «Promotions & coupons: … loyalty points», 0.420–0.434 | El pedido de fidelización, que en el corpus de la Sesión 8 no tenía ninguna evidencia, ahora la tiene |
+
+### Vivo · paso 2: reformulación de la consulta
+
+Primera etapa del RAG: la transcripción cruda se convierte en un **brief estructurado** (`EstimationQuery`) y, con él, en una consulta corta en inglés técnico, que es lo que se embebe.
+
+```
+transcripción ──► LLM + Instructor ──► EstimationQuery ──► compose_search_text ──► embedding
+ (2000-3000 chars)  (prompt versionado)   function, features,    "Online store for a…        (~300 chars)
+                                          technologies, sector…   Features: … For the
+                                                                  ecommerce sector."
+```
+
+| Pieza | Dónde | Qué hace |
+|---|---|---|
+| `EstimationQuery` | [`schemas.py`](app/generation/rag/schemas.py) | `function`, `features`, `technologies`, `sector`, `scale`, `country`, `regulations`, `constraints`. `sector` usa el mismo `Literal` que el corpus, así sirve directo como filtro en el paso siguiente |
+| Prompt versionado | [`prompts/query_reformulation/v1/`](app/foundation/prompts/query_reformulation/v1/) | `system.j2` (extracción) y `rewrite.j2` (fallback). Regla central: ante la duda, campo vacío; un campo inventado es peor que uno vacío |
+| `reformulate_query` | [`query_reformulator.py`](app/generation/rag/query_reformulator.py) | Escalón 1: extracción con Instructor. Escalón 2: si falla, reescritura libre en una oración (log `reformulation_fallback`). Si también falla: `ReformulationError` |
+| `compose_search_text` | idem | Arma el texto a embeber con `function`, `features`, `technologies`, `sector` y `regulations`. Deja afuera `scale`, `country` y `constraints`: no aparecen en los chunks y diluyen el vector (siguen en el brief para la generación) |
+| `REFORMULATION_MODEL` | `.env` | Modelo del reformulador (vacío = `LLM_MODEL`) |
+
+**Diferencias con el curso.** Agregamos `features`: el schema del curso no lo tiene, y sin él lo que el cliente pide («loyalty points», «card checkout») se pierde al armar la consulta. `sector` está cerrado a los valores del corpus en vez de texto libre, así no hace falta mapearlo después. Usamos nuestro wrapper (Instructor + LiteLLM) en lugar de la Responses API.
+
+**Medición: tres caminos sobre las mismas transcripciones.** El bloque central del vivo. Misma base (297 chunks), mismo embedder y sin filtros; lo único que cambia es la consulta:
+
+```bash
+uv run python -m scripts.compare_reformulation_s09
+```
+
+| Transcripción | Consulta | Chars | Mejor distancia | Media top-5 | Ruido «Project Management» en top-10 |
+|---|---|---|---|---|---|
+| 01 clara (finance) | cruda | 1975 | 0.415 | 0.442 | 10% |
+| | **estructurada** | 431 | **0.155** | **0.226** | 0% |
+| | HyDE | 1773 | 0.256 | 0.295 | 0% |
+| 02 ambigua (ecommerce) | cruda | 2854 | 0.575 | 0.592 | 30% |
+| | **estructurada** | 200 | 0.456 | 0.467 | 0% |
+| | HyDE | 1672 | **0.369** | **0.377** | 0% |
+| 03 difícil (healthcare) | cruda | 2397 | 0.477 | 0.487 | 50% |
+| | **estructurada** | 321 | **0.262** | **0.267** | 0% |
+| | HyDE | 1723 | 0.267 | 0.270 | 0% |
+
+Lectura:
+
+- **La transcripción cruda siempre pierde.** Cuanto más divaga la reunión, más tareas de «Discovery & requirements» trae (10% → 30% → 50%): se parece a *una reunión*, no al producto.
+- **Estructurada y HyDE quedan parejas.** HyDE gana en la ambigua porque escribe un documento con la misma forma que los chunks («Component… Tech stack… hours»), y eso acerca por forma, no solo por contenido. Pero la estructurada es 5 a 8 veces más corta, deja un JSON que se puede inspeccionar y su `sector` sirve para filtrar. Por eso el servicio usa la estructurada y HyDE queda solo como contraste, igual que en el curso.
+- **El sector acertó en el 100% de los top-10 con las tres consultas**, porque el corpus está bien separado por sector. Los filtros del paso siguiente no son para este caso, sino para cuando el corpus crezca y los sectores se mezclen.
+- **Iteración del prompt (v1).** En la primera corrida el brief traía «Tech stack: email notifications» (una feature, no una tecnología) y como restricción «Estimation due within one week» (logística de la reunión). Ajustamos las reglas de `technologies`, `constraints` y de qué hacer con las features dudosas (se incluyen como escenarios; solo se excluyen las descartadas). Las distancias variaron ±0.02 entre corridas: el LLM no es determinístico, así que una diferencia de ese tamaño no es una mejora.
+- **Fallback:** 0 de 6 llamadas. El curso marca más de un 5% como señal de un problema con el prompt o el schema.
+
+### Vivo · paso 3: retriever con umbral, filtros y soft-fail
+
+`/api/v1/search` (Sesión 8) devuelve siempre los k más parecidos, aunque ninguno sirva. El retriever de la Sesión 9 separa **lo parecido de lo relevante**:
+
+```
+consulta ──► embedding ──► WHERE filtros ──► ORDER BY distancia LIMIT k ──► distancia < umbral ──► chunks
+                           (sector, tipo,     (índice HNSW)                   (en Python,          │
+                            año)                                              después del LIMIT)   └─ ninguno → [] + low_confidence
+```
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/retrieval/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Online store. Features: card payment checkout, loyalty points.",
+       "filters": {"sectors": ["ecommerce"], "chunk_types": ["historical_task"]}}' | jq
+```
+
+| Pieza | Dónde | Decisión |
+|---|---|---|
+| `RetrievalFilters` | [`schemas.py`](app/generation/rag/schemas.py) | `sectors`, `chunk_types`, `year_min`, `year_max`; todos opcionales. `from_query(brief)` arma el filtro de sector a partir del reformulador |
+| `ChunkStore.search_filtered` | [`repository.py`](app/generation/rag/store/repository.py) | Filtros en el `WHERE`: el sector con `metadata @> {...}`, que puede usar el índice GIN (un `->>` no lo usa). **El umbral no va en el SQL** |
+| `SemanticRetriever.retrieve` | [`retriever.py`](app/generation/rag/retriever.py) | Umbral estricto (`<`) después del `LIMIT`. Si nada pasa: `chunks: []`, `low_confidence: true` y un 200 (soft-fail, no error). Fallas de base o de embeddings → `RetrievalError` → 502 |
+| `POST /api/v1/retrieval/search` | [`app/api/retrieval.py`](app/api/retrieval.py) | `top_k` y `distance_threshold` opcionales; sin ellos usa `RAG_TOP_K` y `RAG_DISTANCE_THRESHOLD`. Autenticación y rate limiting llegan en el paso de la capa de datos |
+
+**Por qué el umbral va después del `LIMIT`:** con los *iterative scans* de pgvector 1.0, un `WHERE distancia < umbral` que deja pasar menos de k filas hace que el índice siga buscando hasta 20.000 tuplas. Con pgvector-health medimos 300–2500 ms así, contra 2–13 ms con el umbral después del `LIMIT`. Los filtros de metadata sí van en el `WHERE`: para eso existen los iterative scans, para que el índice siga hasta juntar k filas que cumplan.
+
+**La respuesta explica el resultado:** `candidates_evaluated` (chunks que cumplen los filtros), `discarded_by_threshold` (cuántos del top-k cortó el umbral) y `nearest_distance` (el más cercano aunque no pase: con `low_confidence`, dice por cuánto no llegó).
+
+**Calibración del umbral** con [`scripts/calibrate_threshold_s09.py`](scripts/calibrate_threshold_s09.py):
+
+```bash
+uv run python -m scripts.calibrate_threshold_s09
+```
+
+- **Positivas:** los briefs de las tres transcripciones, filtrados por su sector como en el pipeline.
+- **Negativas:** lo que el corpus no puede respaldar.
+
+| Consulta | Tipo | Mejor distancia | 10.ª |
+|---|---|---|---|
+| 01 clara (finance) | positiva | 0.155 | 0.355 |
+| 02 ambigua (ecommerce) | positiva | **0.456** | 0.500 |
+| 03 difícil (healthcare) | positiva | 0.260 | 0.334 |
+| Receta de paella | negativa | 0.833 | 0.853 |
+| Resultados de fútbol | negativa | 0.810 | 0.830 |
+| Motor de física para un videojuego | negativa | **0.682** | 0.727 |
+
+Separan positivas de negativas los umbrales **0.50, 0.55, 0.60 y 0.65**. Quedó **0.6**: es el valor del curso, ahora respaldado por nuestras mediciones, con margen de 0.14 sobre la peor positiva y de 0.08 bajo la negativa más cercana.
+
+Lecturas:
+
+- **El umbral no ordena, decide si hay evidencia.** Con 0.6, las positivas pasan sus 10 chunks: el top-k define *cuánta* evidencia llega y el umbral define *si hay* evidencia. Por debajo de 0.50 la reunión ambigua se queda sin nada: es la consulta más débil y la que fija el piso.
+- **La negativa peligrosa es la cercana:** el videojuego es software, así que queda a 0.68, mucho más cerca que la paella (0.83). Un umbral de 0.70 ya le daría 2 chunks como «evidencia».
+- **El perfil chunk contra chunk de la Sesión 8 no sirve para esto.** Su valle estaba en ~0.19 porque compara chunks entre sí; una consulta reformulada cae en otra zona (0.15–0.50). El umbral se calibra con consultas como las de producción.
+- Con 297 chunks, el filtro de sector casi no cambia el resultado (el corpus ya separa bien por sector). Está para cuando el corpus crezca y los sectores se mezclen.
+- **Ojo con filtrar solo tareas** (`chunk_types: ["historical_task"]`): en una prueba con una consulta corta de la reunión ambigua, las 5 tareas devueltas quedaron entre 0.524 y 0.582, cerca del 0.6. Las tareas son textos breves y de plantilla, así que quedan más lejos que los componentes de la Sesión 8. Si el pipeline filtra por tipo de chunk, hay que volver a correr la calibración con ese filtro.
+
+### Vivo · paso 4: ensamblar el contexto (augmentation)
+
+El antipatrón es `"\n\n".join(chunk.content for chunk in chunks)`: el modelo no sabe dónde termina una fuente, no tiene con qué id citarla y mezcla datos de proyectos distintos como si fueran uno. [`context_assembler.py`](app/generation/rag/context_assembler.py) arma en cambio un bloque con estructura:
+
+```xml
+<budget id="TASK-2024-0003" sector="ecommerce" year="2024" total_hours="507" total_components="17" retrieved_components="2">
+<source id="30206" chunk_type="historical_task" module="Checkout & Cart" estimated_hours="24" distance="0.456">
+Module: Checkout & Cart
+Component: Promotions & coupons
+Description: Discount rules, coupons and loyalty points. …
+</source>
+<source id="30205" …>…</source>
+</budget>
+<budget id="TASK-2022-0010" …>…</budget>
+```
+
+| Decisión | Por qué |
+|---|---|
+| **`<source id=…>` con la metadata como atributos** | El modelo ve dónde empieza y termina cada fuente y con qué id citarla. La distancia va como atributo: es una señal explícita de relevancia |
+| **Agrupado en `<budget>` con los totales del padre** (agregado nuestro; el curso usa `<source>` sueltos) | Resuelve el fallo 5 del diagnóstico: «24 h» solo no dice nada sin saber que es una de 17 tareas de un proyecto de 507 h. Además deja explícito qué fuentes son del mismo proyecto. Los totales se calculan en SQL sumando los chunks del mismo documento (`ChunkStore.budget_totals`), sin reingerir |
+| **Orden: el más relevante primero** | Los presupuestos van por su mejor distancia y, dentro de cada uno, sus chunks por distancia. Con K=10 el efecto *lost in the middle* es chico; `RAG_CONTEXT_ORDER=u_pattern` alterna principio y final para cuando K crezca |
+| **Recorte por chunk entero** (`RAG_MAX_CONTEXT_TOKENS`, 16.384) | Si no entra, se descartan chunks enteros empezando por el menos relevante. Un chunk partido es peor que uno menos. Los tokens se cuentan con el XML incluido: los delimitadores también se pagan |
+| **Contenido neutralizado** | Solo se escapan `<` y `>`: un chunk no puede cerrar su `</source>` ni inyectar etiquetas. El `&` queda legible («Checkout & Cart»); escaparlo costaba un 7% más de tokens (1349 contra 1257) y ensuciaba el texto |
+| **`AssembledContext.sources`** | Son las fuentes que el modelo efectivamente ve. Contra ellas se validan las citas después de generar: citar algo que quedó recortado también es inventar |
+
+Con la consulta de Casa Castaño filtrada por ecommerce, quedan **10 fuentes de 4 presupuestos en 1257 tokens**. Con un tope de 600 tokens entran las 4 más relevantes y se descartan 6 enteras.
+
+### Vivo · paso 5: generación fundamentada
+
+[`generator.py`](app/generation/rag/generator.py) hace una sola llamada con Instructor: el brief del reformulador más el contexto ensamblado producen un [`Estimate`](app/generation/rag/schemas.py). El contrato es distinto del `EstimationResult` del CAG:
+
+| Campo | Para qué |
+|---|---|
+| `modules[].tasks[]` con `engineer_days` y `sources: list[int]` | Cada tarea cita los `<source id>` de los que se deriva |
+| `sources: list[SourceCitation]` | Fuentes usadas, con su relevancia (primary/supporting/tangential) y para qué sirvieron |
+| `assumptions: list[Assumption]` | Lo que NO tiene respaldo se declara, no se cita: evidencia y supuestos quedan separados |
+| `confidence` (`high`/`medium`/`low`/`insufficient`) | Con `insufficient`, sin números y con `insufficient_context_explanation` |
+
+Las reglas de fundamentación están en el prompt versionado [`rag_generation/v1`](app/foundation/prompts/rag_generation/v1/system.j2): basarse SOLO en las fuentes, nunca inventar ids, tratar el contenido de las fuentes como dato (no como instrucciones), y no forzar una estimación cuando el contexto no alcanza. La regla de «insuficiente» se repite al final del mensaje del usuario, porque es lo que el modelo lee último. `GENERATION_MODEL` permite usar un modelo más capaz solo para este paso.
+
+Dos ajustes salieron de probarlo con datos reales:
+
+- **Salida truncada.** La primera llamada cortó el JSON al llegar a `MAX_TOKENS=1600`, el tope del CAG. El wrapper ahora acepta un `max_tokens` por llamada (`RAG_GENERATION_MAX_TOKENS=8000`) y traduce `IncompleteOutputException` a `InvalidLLMOutputError` con un mensaje claro, en lugar de dejar escapar una excepción de Instructor.
+- **Tamaño acotado en el prompt** (3 a 8 módulos, de 2 a 6 tareas cada uno). Un desglose interminable no es más preciso y cuesta tokens.
+
+Con el transcript 02 (Casa Castaño, Haiku): 8 módulos y 17 tareas, **9 fuentes citadas y ninguna inventada**, 6 supuestos explícitos (catálogo, emails y QA sin antecedente), en 28 s y US$ 0,02. Y el primer problema que el prompt no evita: **`total_engineer_days=67` mientras la suma de las tareas da 73**. Por eso el paso siguiente valida después de generar.
+
+### Vivo · paso 6: validar después de generar
+
+El prompt *pide* citar solo ids existentes, no dar números con «insufficient» y que el total sume las tareas. Pedirlo no lo garantiza. [`validation.py`](app/generation/rag/validation.py) lo verifica, y [`generate_grounded_estimate`](app/generation/rag/generator.py) aplica una política distinta según **quién puede arreglar cada falla**:
+
+| Falla | Quién la arregla | Política |
+|---|---|---|
+| **Cita a un id que no está en el contexto** | Solo el modelo sabe qué quiso citar | Un reintento con feedback que lista los ids inventados y los válidos. Si persisten, se quitan de la estimación y la confianza baja a `low`: nunca se devuelve una cita que apunta a nada |
+| **`insufficient` con números, o sin explicación** | No se puede adivinar qué sobra, si los números o el «insufficient» | Un reintento; si persiste, `MalformedEstimateError` |
+| **`total_engineer_days` ≠ suma de las tareas** | Es aritmética | La corrige el código, sin otra llamada. El total declarado queda en `declared_total` para medir cuánto se equivoca el modelo |
+
+Los ids válidos son los de `AssembledContext.sources`, es decir, lo que el modelo **vio**, no lo que se recuperó. Citar un chunk que quedó recortado también es inventar.
+
+Con datos reales: en dos corridas sobre el mismo transcript, el modelo declaró un total distinto de la suma de sus tareas (67 contra 73, y 38 contra 28). Las citas inventadas fueron cero. El número que importa: **la misma consulta dio 73 y 28 días en dos corridas**. La variabilidad entre corridas es grande, y medirla es trabajo de los evals (sesión siguiente); validar no la resuelve.
+
+### Vivo · paso 7: el pipeline entero y sus etapas
+
+[`pipeline.py`](app/generation/rag/pipeline.py) encadena las etapas; cada una sigue en su módulo:
+
+```
+guardrail → reformulación → retrieval (filtros + umbral) ─┬→ soft-fail → «insufficient» (sin llamar al generador)
+                                                          └→ ensamblado → generación validada
+```
+
+| Endpoint | Qué hace |
+|---|---|
+| `POST /api/v1/estimate/from-transcript` | Transcripción (100 a 50.000 caracteres) → `{estimate, trace}` |
+| `POST /api/v1/estimate/stages/reformulate` | Etapa 1: brief estructurado + texto de búsqueda |
+| `POST /api/v1/retrieval/search` | Etapa 2 (paso 3) |
+| `POST /api/v1/estimate/stages/assemble` | Etapa 3: chunks → bloque de contexto (puro) |
+| `POST /api/v1/estimate/stages/generate` | Etapa 4: brief + chunks → estimación validada |
+
+- **La traza viaja con la respuesta.** Incluye el brief, qué recuperó el retrieval (candidatos, descartados por umbral, la distancia más cercana), qué ids entraron al contexto y cuáles se recortaron, cada llamada al LLM con su costo, los reintentos, el total declarado y los milisegundos por etapa. Sin ella, un «insufficient» no se puede diagnosticar: ¿falló el brief, el retrieval o la generación?
+- **Soft-fail barato.** Si nada pasa el umbral no se llama al generador: decir «no hay evidencia» cuesta una llamada (la reformulación), no dos.
+- **Las etapas son sin estado y reusan las mismas funciones**, sin lógica duplicada. `generate` recibe los chunks y no el texto del contexto: el servidor vuelve a ensamblar, así el contexto que ve el modelo y los ids contra los que valida las citas salen del mismo lugar. A diferencia del curso, `generate` aplica los mismos reintentos que el pipeline, para que una etapa y el pipeline den lo mismo.
+- **Guardrail de entrada** (el de la sesión 6) antes de gastar nada: una transcripción con datos personales responde 400.
+
+Prueba real contra el endpoint (Haiku en las dos llamadas):
+
+| Transcript | Sector | Más cercano | Resultado | Total (declarado) | Llamadas | Costo | Generación |
+|---|---|---|---|---|---|---|---|
+| 01 claro | finance | 0,150 | medium, 7 módulos | 83 d (91) | 2 | US$ 0,024 | 30 s |
+| 02 ambiguo | ecommerce | 0,465 | medium, 5 módulos | 30 d (31) | 2 | US$ 0,021 | 24 s |
+| 03 difícil | healthcare | 0,255 | medium, 7 módulos | 66 d (67) | 2 | US$ 0,024 | 30 s |
+| catering de boda | — | 0,753 | **insufficient**, sin números | — | **1** | US$ 0,002 | — |
+
+Lo que muestra:
+
+- En las cinco generaciones reales de los pasos 5 a 7, el total declarado **nunca** coincidió con la suma de las tareas. Corregirlo en código no era un caso borde.
+- No hubo ninguna cita inventada.
+- La generación es el 85% de la latencia. Para la UI eso pide streaming o un progreso por etapas.
+
+### Vivo · paso 8: capa de datos como servicio
+
+Los endpoints de la sesión 9 cuestan dinero (embeddings y 2 o 3 llamadas al LLM por estimación). Antes de exponerlos, tres protecciones:
+
+| Protección | Cómo | Por qué así |
+|---|---|---|
+| **API key por router** ([`security.py`](app/api/security.py)) | Header `X-API-Key`. `RETRIEVAL_API_KEY` para `/retrieval/search`, `ESTIMATE_API_KEY` para `/estimate/from-transcript` y las etapas | Quien puede buscar no puede estimar, y cada key se revoca por separado. Se compara con `secrets.compare_digest`: `==` corta en el primer carácter distinto y el tiempo de respuesta filtra el prefijo. **Sin key configurada, 503**: cerrado por defecto, nunca abierto por olvido |
+| **Rate limiting por key** ([`rate_limiting.py`](app/api/rate_limiting.py), slowapi) | 10/min para estimar, 30/min las etapas, 120/min el retrieval (`RATE_LIMIT_*`). La 429 trae `Retry-After` | Por key y no por IP: clientes detrás del mismo NAT no comparten cupo, y rotar IPs no esquiva el límite. El bucket es un hash de la key, así el secreto no queda en el storage |
+| **Idempotencia** ([`idempotency.py`](app/generation/rag/idempotency.py)) | Header `Idempotency-Key`. Misma key y mismo cuerpo → la respuesta guardada, con `Idempotent-Replayed: true`. Misma key con **otro** cuerpo → 409 | Un cliente que reintenta tras un timeout no paga dos veces. El 409 lo agregamos nosotros: sin él, reusar una key por error devuelve la estimación de *otra* transcripción |
+
+Decisiones propias:
+
+- **Idempotencia en Postgres, no en Redis** (migración `0002`, tabla `idempotency_keys`). Redis no está en el stack y Postgres sí. Sobrevive reinicios y lo comparten todos los workers.
+- **Solo se guardan las respuestas exitosas**, incluida «insufficient». Un error se puede reintentar.
+- **Si la base de idempotencia falla, se sigue sin ella** (*fail open*, con log). La estimación no tiene efectos secundarios: a lo sumo se paga dos veces.
+- **Las rutas de sesiones anteriores** (`/api/v1/estimate`, sesiones, ingesta) **siguen abiertas**. Protegerlas es un cambio aparte.
+
+Límites conocidos:
+
+- El limiter cuenta en memoria del proceso. Con varios workers cada uno cuenta por su lado, y hace falta un storage compartido (`storage_uri` de slowapi).
+- Dos pedidos *simultáneos* con la misma key corren los dos. Se evita reservando la key con un estado «processing».
+- Las repeticiones y los 409 también cuentan para el límite.
+
+Prueba real con un límite de 3/min: sin key, 401; con la key de retrieval, 401; primera estimación en 3,8 s; repetición con la misma key en **9 ms y el mismo JSON**; misma key con otro texto, 409; la cuarta llamada del minuto, 429. Hubo **una sola llamada al LLM** en toda la prueba.
+
+```bash
+curl -X POST localhost:8000/api/v1/estimate/from-transcript \
+  -H "X-API-Key: $ESTIMATE_API_KEY" -H "Idempotency-Key: reunion-casa-castano-01" \
+  -H "Content-Type: application/json" -d @pedido.json
+```
+
+### Vivo · paso 9: cliente Streamlit y cierre
+
+La página [`pages/1_RAG_desde_transcripcion.py`](pages/1_RAG_desde_transcripcion.py) aparece como segunda página del cliente, al lado del chat del CAG. Como el chat, solo habla HTTP con la API: no importa el pipeline.
+
+- **Modo completo:** `from-transcript` con una `Idempotency-Key` derivada del texto. Muestra la estimación por módulos (cada tarea con sus fuentes, o «supuesto» si no tiene), los supuestos, las fuentes citadas y la traza: chunks, distancia más cercana, llamadas, costo, ms por etapa y las correcciones de la validación. Si la respuesta sale del registro de idempotencia, lo avisa.
+- **Modo paso a paso:** las cuatro etapas una tras otra, cada una con su artefacto: el brief, la tabla de chunks con su distancia, el bloque XML y la estimación. Si el retrieval da *soft-fail*, se detiene sin llamar al generador.
+- Las keys salen de `ESTIMATE_API_KEY` y `RETRIEVAL_API_KEY` del `.env`. El panel lateral solo dice si están configuradas, y un test verifica que nunca se muestren.
+
+Prueba en el navegador con el transcript 01:
+
+- Modo completo: 75 días en 3 módulos, 4 fuentes citadas, 5 supuestos, US$ 0,018.
+- La segunda vez: «Resultado guardado», sin llamar al LLM.
+- Paso a paso: 1299 tokens de contexto con 3 presupuestos, y **40 días**.
+
+### Qué deja la sesión 9
+
+| Fallo del diagnóstico ([`arquitectura-actual.md`](arquitectura-actual.md)) | Dónde se resolvió |
+|---|---|
+| Se embebía la transcripción cruda: el top-K se llenaba de tareas de gestión de proyecto | Paso 2: reformulación estructurada (ruido de 50% a 0%) |
+| Sin umbral: siempre devolvía K chunks, aunque fueran ruido | Paso 3: umbral calibrado y *soft-fail* |
+| Sin filtros: sectores mezclados | Pasos 2 y 3: el sector del brief filtra por metadata |
+| El modelo no sabía de qué proyecto era cada chunk | Paso 4: `<budget>` con los totales del padre |
+| Números sin fuente y sin «no sé» | Pasos 5 y 6: citas validadas, supuestos explícitos y `insufficient` |
+
+Queda abierto, para la sesión de evals: **la misma entrada da estimaciones muy distintas entre corridas** (73 contra 28 días; 75 contra 40). Validar asegura que cada número esté citado y que la suma cierre, pero no que el número sea estable ni correcto. Eso se mide con evals de varias corridas (faithfulness, calidad del retrieval y dispersión) antes de tocar el prompt o el modelo.
+
 ## Estructura
 
 Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dónde quedó cada pieza» en [ARCHITECTURE.md](ARCHITECTURE.md)):
@@ -1076,21 +1387,24 @@ Arquitectura en capas desde la Sesión 7 (detalle, dependencias y tabla de «dó
 estimador-cag/
 ├── app/
 │   ├── main.py, config.py, logging_config.py
-│   ├── api/                 # Routers HTTP: estimations, sessions, ingestion
+│   ├── api/                 # Routers HTTP; S9: rag_estimate, retrieval, security, rate_limiting
 │   ├── domain/              # Casos de uso (estimación con y sin sesión) y schemas
 │   ├── generation/
 │   │   ├── cag/             # Caché exact-match
 │   │   ├── conversation/    # Sesiones, compresión (resumen + anclas), tier, metadata
 │   │   ├── agentic/         # Actor-Critic-Boss
-│   │   └── rag/             # Embeddings y similitud coseno
+│   │   └── rag/             # Ingesta, store, retriever, reformulador, contexto, generador, validación, pipeline
 │   ├── foundation/          # LLM (wrapper, métricas), prompts, guardrails, adjuntos
 │   └── ingestion/           # Catálogo, Document, parsers, limpieza, PII (Sesión 6)
-├── data/                    # Datos de ejemplo y catálogo de fuentes
+├── data/                    # Datos de ejemplo, catálogo de fuentes y corpus por tareas
 ├── evals/                   # Golden dataset, métricas, runner y stress test
-├── scripts/                 # Pre-flight, demos y compare
-├── streamlit_app.py         # Cliente
+├── examples/transcripts/    # Reuniones de ejemplo (Sesión 9)
+├── scripts/                 # Pre-flight, demos, compare y trace
+├── streamlit_app.py         # Cliente: chat del CAG
+├── pages/                   # Cliente: estimación RAG desde transcripción (Sesión 9)
 ├── tests/
 ├── ARCHITECTURE.md
+├── arquitectura-actual.md   # Diagnóstico de la Sesión 9
 └── pyproject.toml
 ```
 
@@ -1206,6 +1520,12 @@ El cliente trabaja **por sesiones**:
 - El panel lateral muestra la **memoria del proyecto** (`project_metadata`), separada de la conversación (el historial), y cuánto texto se extrajo de cada adjunto.
 - **Nueva conversación** crea otra sesión y resetea el estado.
 - Si el servicio se reinicia, la sesión se pierde (vive en memoria del proceso) y el cliente lo avisa.
+
+La segunda página, **RAG desde transcripción** (Sesión 9), estima desde una reunión con citas al histórico, en modo completo o paso a paso. Necesita `ESTIMATE_API_KEY` y `RETRIEVAL_API_KEY` en el `.env`, las mismas que usa el servicio:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
 
 El endpoint de streaming parcial (`POST /api/v1/estimate/stream`) sigue disponible en la API, pero el cliente ya no lo usa: los turnos de sesión devuelven la respuesta completa.
 

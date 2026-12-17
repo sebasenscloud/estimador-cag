@@ -7,7 +7,10 @@ import instructor
 import litellm
 import openai
 import structlog
-from instructor.core.exceptions import InstructorRetryException
+from instructor.core.exceptions import (
+    IncompleteOutputException,
+    InstructorRetryException,
+)
 from pydantic import BaseModel, ValidationError
 
 from app.config import settings
@@ -113,6 +116,7 @@ def generate_structured(
     response_model: type[ResponseModel],
     purpose: str = "estimation",
     model: str | None = None,
+    max_tokens: int | None = None,
 ) -> LLMCall[ResponseModel]:
     """Atajo para un solo turno: system + user como texto."""
     return generate_structured_from_messages(
@@ -120,6 +124,7 @@ def generate_structured(
         response_model,
         purpose=purpose,
         model=model,
+        max_tokens=max_tokens,
     )
 
 
@@ -128,6 +133,7 @@ def generate_structured_from_messages(
     response_model: type[ResponseModel],
     purpose: str = "estimation",
     model: str | None = None,
+    max_tokens: int | None = None,
 ) -> LLMCall[ResponseModel]:
     """Pide al modelo una respuesta que cumpla `response_model`.
 
@@ -142,10 +148,12 @@ def generate_structured_from_messages(
     Devuelve un `LLMCall` con el resultado y sus métricas (latencia, tokens,
     costo, modelo y proveedor); `purpose` identifica para qué se hizo la llamada.
     `model` permite usar otro modelo que LLM_MODEL (por ejemplo, uno barato para
-    resumir).
+    resumir) y `max_tokens`, otro tope de salida que MAX_TOKENS (la estimación
+    RAG con citas necesita más que la del CAG).
     """
     start = time.perf_counter()
     model = model or settings.llm_model
+    max_tokens = max_tokens or settings.max_tokens
     client = get_client()
     retries = [0]
 
@@ -167,7 +175,7 @@ def generate_structured_from_messages(
             messages=messages,
             response_model=response_model,
             max_retries=settings.llm_max_retries,
-            max_tokens=settings.max_tokens,
+            max_tokens=max_tokens,
             api_key=api_key_for(model),
         )
     except InstructorRetryException as error:
@@ -177,6 +185,14 @@ def generate_structured_from_messages(
         raise InvalidLLMOutputError(
             f"El modelo no devolvió una respuesta válida tras "
             f"{error.n_attempts} intentos: {error}"
+        ) from error
+    except IncompleteOutputException as error:
+        # El modelo llegó a max_tokens antes de cerrar el JSON: no hay salida
+        # válida que reintentar con el mismo tope.
+        _log_failed(model, error)
+        raise InvalidLLMOutputError(
+            f"La respuesta quedó incompleta: llegó al límite de {max_tokens} "
+            "tokens de salida (MAX_TOKENS o el tope de esa llamada)."
         ) from error
     except openai.APIError as error:
         _log_failed(model, error)

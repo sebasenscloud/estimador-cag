@@ -126,3 +126,39 @@ def render_summary_prompt(
     system = environment.get_template("system.j2").render(**context).strip()
     user = environment.get_template("user.j2").render(**context).strip()
     return system, user
+
+
+def render_query_reformulation_prompt(sectors: list[str], version: str = "v1") -> str:
+    """System prompt del reformulador (Sesión 9): transcripción → EstimationQuery.
+
+    `sectors` son los valores válidos del corpus: el prompt los enumera para
+    que el modelo elija uno o null, nunca un sector inventado.
+    """
+    environment = _get_environment(version, family="query_reformulation")
+    return environment.get_template("system.j2").render(sectors=sectors).strip()
+
+
+def render_query_rewrite_prompt(version: str = "v1") -> str:
+    """System prompt del fallback: reescritura libre en una sola consulta."""
+    environment = _get_environment(version, family="query_reformulation")
+    return environment.get_template("rewrite.j2").render().strip()
+
+
+def render_rag_generation_prompt(
+    query, context: str, feedback: str | None = None, version: str = "v1"
+) -> tuple[str, str]:
+    """Prompt del generador RAG (Sesión 9): (system, user).
+
+    El system fija las reglas de fundamentación; el user trae el brief, el
+    contexto ensamblado y, al final, repite la regla de «insuficiente» (los
+    modelos atienden más al final). `feedback` es la corrección de un
+    reintento (citas inventadas o incoherencia).
+    """
+    environment = _get_environment(version, family="rag_generation")
+    system = environment.get_template("system.j2").render().strip()
+    user = (
+        environment.get_template("user.j2")
+        .render(query=query, context=context, feedback=feedback)
+        .strip()
+    )
+    return system, user

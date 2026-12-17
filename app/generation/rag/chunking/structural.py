@@ -22,12 +22,18 @@ from app.generation.rag.schemas import Budget, BudgetComponent, Chunk
 
 
 def render_component_text(budget: Budget, component: BudgetComponent) -> str:
-    """Encabezado con el contexto padre + detalle del componente: lo que se embebe."""
+    """Encabezado con el contexto padre + detalle del componente: lo que se embebe.
+
+    La línea `Module:` aparece solo si el componente la trae (tareas de la
+    Sesión 9), así el texto de los presupuestos de la Sesión 8 no cambia.
+    """
+    module_line = f"Module: {component.module}\n" if component.module else ""
     return (
         f"[Project: {budget.project_summary}]\n"
         f"[Client sector: {budget.client_metadata.sector} | "
         f"Year: {budget.year} | Main tech: {budget.main_technology}]\n"
         "\n"
+        f"{module_line}"
         f"Component: {component.name}\n"
         f"Description: {component.description}\n"
         f"Tech stack: {', '.join(component.tech_stack)}\n"
@@ -61,7 +67,7 @@ def serialize_budget(budget: Budget) -> str:
 
 def component_metadata(budget: Budget, component: BudgetComponent) -> dict:
     """Metadata filtrable que viaja con un chunk de componente (no se embebe)."""
-    return {
+    metadata = {
         "budget_id": budget.budget_id,
         "component_id": component.component_id,
         "client_sector": budget.client_metadata.sector,
@@ -70,6 +76,9 @@ def component_metadata(budget: Budget, component: BudgetComponent) -> dict:
         "complexity": component.complexity,
         "estimated_hours": component.estimated_hours,
     }
+    if component.module:
+        metadata["module"] = component.module
+    return metadata
 
 
 class JSONStructuralChunker(Chunker):
